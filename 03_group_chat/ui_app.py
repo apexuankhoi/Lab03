@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import collections
+import hashlib
 import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1068,10 +1072,520 @@ class AVEngine {
     this._pendingBlits = {};
     this._frameDecoders = {};
     this.dropRate = 0;
+    this.serverDropRate = 0;
     this.showGlitch = true;
     this.peerBuffers = {};
     this.sliceTrackers = {};
+    this._ws = null;
+    this._wsReconnTimer = null;
+    this._trackReaders = {};
+    this._vp8Encoders = {};
+    this._vp8Decoders = {};
+    this._vp8Active = {};
+    this._needKey = { 0: true, 1: true };
+    this._lastSliceSent = { 0: 0, 1: 0 };
+    this._lastKeyReqSent = {};
+    this._jpgSending = { 0: false, 1: false };
+    this._jpgCanvas = { 0: null, 1: null };
+    this._fpsStat = {};
+    this._txtEnc = new TextEncoder();
+    this._txtDec = new TextDecoder();
+    this._connectMediaWS();
     this.watchdogTimer = setInterval(() => this._checkStreamFreeze(), 500);
+  }
+
+  _connectMediaWS() {
+    if (this._ws && (this._ws.readyState === 0 || this._ws.readyState === 1)) return;
+    try {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${location.host}/ws/media`);
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => {
+        this._needKey[0] = true;
+        this._needKey[1] = true;
+      };
+      ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          this._handleWsBinary(ev.data);
+        }
+      };
+      ws.onclose = () => {
+        if (this._ws === ws) this._ws = null;
+        clearTimeout(this._wsReconnTimer);
+        this._wsReconnTimer = setTimeout(() => this._connectMediaWS(), 600);
+      };
+      ws.onerror = () => {
+        try { ws.close(); } catch (e) {}
+      };
+      this._ws = ws;
+    } catch (e) {}
+  }
+
+  _wsReady() {
+    return !!(this._ws && this._ws.readyState === 1);
+  }
+
+  _shouldUseSliceMode() {
+    return (this.dropRate > 0) || (this.serverDropRate > 0);
+  }
+
+  setServerDropRate(rate) {
+    const prev = this.serverDropRate;
+    this.serverDropRate = Math.max(0, Math.min(100, Number(rate) || 0));
+    if (prev > 0 && this.serverDropRate === 0) {
+      this._needKey[0] = true;
+      this._needKey[1] = true;
+    } else if (prev === 0 && this.serverDropRate > 0) {
+      this._closeVp8Encoder(0);
+      this._closeVp8Encoder(1);
+    }
+  }
+
+  requestKeyframe(streamId = -1) {
+    if (streamId === 0 || streamId === -1) this._needKey[0] = true;
+    if (streamId === 1 || streamId === -1) {
+      this._needKey[1] = true;
+      // Nếu màn hình chia sẻ đang đứng yên (không có pixel đổi), ép đẩy 1 keyframe từ liveVid
+      setTimeout(() => {
+        if (this._needKey[1] && this.livestreaming && !this._shouldUseSliceMode() && this.liveVid && this.liveVid.readyState >= 2 && typeof VideoFrame !== "undefined") {
+          let f = null;
+          try {
+            f = new VideoFrame(this.liveVid, { timestamp: Math.round(performance.now() * 1000) });
+            this._onCapturedVideoFrame(1, f, this._liveGen, () => this._liveGen, () => this.livestreaming);
+          } catch (e) {}
+          finally { if (f) f.close(); }
+        }
+      }, 120);
+    }
+  }
+
+  _sendWsControl(cmd, target = "") {
+    if (!this._wsReady()) return false;
+    const tBytes = target ? this._txtEnc.encode(target) : new Uint8Array(0);
+    const pkt = new Uint8Array(2 + tBytes.length);
+    pkt[0] = 0x04;
+    pkt[1] = cmd;
+    if (tBytes.length) pkt.set(tBytes, 2);
+    try {
+      this._ws.send(pkt);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  _sendKeyReqThrottled(sender, streamId) {
+    const key = `${streamId}:${sender}`;
+    const now = Date.now();
+    if (now - (this._lastKeyReqSent[key] || 0) < 550) return;
+    this._lastKeyReqSent[key] = now;
+    this._sendWsControl(streamId === 1 ? 3 : 2, sender);
+  }
+
+  _handleWsBinary(buf) {
+    const u8 = new Uint8Array(buf);
+    if (u8.length < 2) return;
+    const view = new DataView(buf);
+    const type = u8[0];
+
+    if (type === 0x11) {
+      // [0x11][1B sid][1B isKey][2B w][2B h][4B tsMs][1B senderLen][sender][vp8Bytes]
+      if (u8.length < 13) return;
+      const streamId = u8[1];
+      const isKey = u8[2] === 1;
+      const w = view.getUint16(3, false);
+      const h = view.getUint16(5, false);
+      const tsMs = view.getUint32(7, false);
+      const slen = u8[11];
+      if (12 + slen > u8.length) return;
+      const sender = this._txtDec.decode(u8.subarray(12, 12 + slen));
+      const payload = u8.subarray(12 + slen);
+      this._decodeIncomingVp8(streamId, sender, isKey, w, h, tsMs, payload);
+      return;
+    }
+
+    if (type === 0x12) {
+      // [0x12][1B sid][2B w][2B h][1B senderLen][sender][jpegBytes]
+      if (u8.length < 8) return;
+      const streamId = u8[1];
+      const slen = u8[6];
+      if (7 + slen > u8.length) return;
+      const sender = this._txtDec.decode(u8.subarray(7, 7 + slen));
+      const payload = u8.subarray(7 + slen);
+      this._decodeIncomingBinaryJpeg(streamId, sender, payload);
+      return;
+    }
+
+    if (type === 0x13) {
+      // [0x13][1B senderLen][sender][pcmInt16Bytes]
+      if (u8.length < 3) return;
+      const slen = u8[1];
+      if (2 + slen >= u8.length) return;
+      const sender = this._txtDec.decode(u8.subarray(2, 2 + slen));
+      const pcmBuf = buf.slice(2 + slen);
+      this._playIncomingPcmBuffer(sender, pcmBuf);
+      return;
+    }
+
+    if (type === 0x14) {
+      // [0x14][1B cmd: 0=vid_off, 1=live_stop, 2=key_req_cam, 3=key_req_live][1B slen][sender]
+      if (u8.length < 3) return;
+      const cmd = u8[1];
+      const slen = u8[2];
+      const sender = slen > 0 && 3 + slen <= u8.length ? this._txtDec.decode(u8.subarray(3, 3 + slen)) : "";
+      if (cmd === 0) this.updateIncomingVideo(sender, "");
+      else if (cmd === 1) this.updateIncomingLive(sender, "");
+      else if (cmd === 2) this.requestKeyframe(0);
+      else if (cmd === 3) this.requestKeyframe(1);
+    }
+  }
+
+  _closeVp8Encoder(streamId) {
+    const st = this._vp8Encoders[streamId];
+    delete this._vp8Encoders[streamId];
+    if (st && st.encoder) {
+      try {
+        if (st.encoder.state !== "closed") st.encoder.close();
+      } catch (e) {}
+    }
+  }
+
+  _closeVp8Decoder(bufKey) {
+    const st = this._vp8Decoders[bufKey];
+    delete this._vp8Decoders[bufKey];
+    delete this._vp8Active[bufKey];
+    if (st && st.decoder) {
+      try {
+        if (st.decoder.state !== "closed") st.decoder.close();
+      } catch (e) {}
+    }
+  }
+
+  _stopTrackPump(streamId) {
+    const reader = this._trackReaders[streamId];
+    delete this._trackReaders[streamId];
+    if (reader) {
+      try { reader.cancel().catch(() => {}); } catch (e) {}
+    }
+    this._closeVp8Encoder(streamId);
+  }
+
+  _ensureVp8Encoder(streamId, outW, outH) {
+    const cur = this._vp8Encoders[streamId];
+    if (cur && cur.w === outW && cur.h === outH && cur.encoder && cur.encoder.state === "configured") {
+      return cur;
+    }
+    this._closeVp8Encoder(streamId);
+    const encState = { encoder: null, w: outW, h: outH, count: 0, lastKeyAt: 0 };
+    try {
+      const encoder = new VideoEncoder({
+        output: (chunk) => {
+          if (!this._wsReady()) return;
+          if (streamId === 0 && (!this.active || this.camOff)) return;
+          if (streamId === 1 && !this.livestreaming) return;
+          const pkt = new Uint8Array(11 + chunk.byteLength);
+          const dv = new DataView(pkt.buffer);
+          pkt[0] = 0x01;
+          pkt[1] = streamId;
+          pkt[2] = chunk.type === "key" ? 1 : 0;
+          dv.setUint16(3, encState.w, false);
+          dv.setUint16(5, encState.h, false);
+          dv.setUint32(7, (Math.floor((chunk.timestamp || 0) / 1000)) >>> 0, false);
+          chunk.copyTo(pkt.subarray(11));
+          try { this._ws.send(pkt); } catch (e) {}
+        },
+        error: () => {
+          this._closeVp8Encoder(streamId);
+          this._needKey[streamId] = true;
+        },
+      });
+      encoder.configure({
+        codec: "vp8",
+        width: outW,
+        height: outH,
+        bitrate: streamId === 1 ? 3_000_000 : 1_500_000,
+        framerate: 60,
+        latencyMode: "realtime",
+        bitrateMode: "variable",
+        hardwareAcceleration: "prefer-software",
+      });
+      encState.encoder = encoder;
+      this._vp8Encoders[streamId] = encState;
+      this._needKey[streamId] = true;
+      return encState;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  _startTrackPump(streamId, track, genGetter, isActiveFn) {
+    this._stopTrackPump(streamId);
+    const gen = genGetter();
+    if (typeof MediaStreamTrackProcessor !== "undefined" && track && track.readyState === "live") {
+      try {
+        const proc = new MediaStreamTrackProcessor({ track });
+        const reader = proc.readable.getReader();
+        this._trackReaders[streamId] = reader;
+        (async () => {
+          try {
+            while (gen === genGetter() && isActiveFn()) {
+              const { value: frame, done } = await reader.read();
+              if (done || !frame) break;
+              try {
+                if (gen === genGetter() && isActiveFn()) {
+                  this._onCapturedVideoFrame(streamId, frame, gen, genGetter, isActiveFn);
+                }
+              } finally {
+                frame.close();
+              }
+            }
+          } catch (e) {}
+          finally {
+            try { reader.cancel().catch(() => {}); } catch (e) {}
+            if (this._trackReaders[streamId] === reader) delete this._trackReaders[streamId];
+          }
+        })();
+        return;
+      } catch (e) {}
+    }
+
+    const vid = streamId === 0 ? this.hiddenVid : this.liveVid;
+    const tick = () => {
+      if (gen !== genGetter() || !isActiveFn()) return;
+      if (vid && vid.srcObject && vid.readyState >= 2) {
+        if (typeof VideoFrame !== "undefined") {
+          let frame = null;
+          try {
+            frame = new VideoFrame(vid, { timestamp: Math.round(performance.now() * 1000) });
+            this._onCapturedVideoFrame(streamId, frame, gen, genGetter, isActiveFn);
+          } catch (e) {}
+          finally { if (frame) frame.close(); }
+        }
+      }
+      if (vid && vid.requestVideoFrameCallback) {
+        vid.requestVideoFrameCallback(tick);
+      } else {
+        setTimeout(tick, 16);
+      }
+    };
+    if (vid && vid.requestVideoFrameCallback) vid.requestVideoFrameCallback(tick);
+    else setTimeout(tick, 16);
+  }
+
+  _onCapturedVideoFrame(streamId, frame, gen, genGetter, isActiveFn) {
+    const rawW = frame.displayWidth || frame.codedWidth || (streamId === 1 ? 1280 : 640);
+    const rawH = frame.displayHeight || frame.codedHeight || (streamId === 1 ? 720 : 480);
+    if (!rawW || !rawH) return;
+
+    if (this._shouldUseSliceMode()) {
+      this._closeVp8Encoder(streamId);
+      const now = performance.now();
+      const minGap = streamId === 1 ? 90 : 80;
+      const busy = streamId === 1 ? this.liveBusy : this.vidBusy;
+      if (busy || (now - (this._lastSliceSent[streamId] || 0)) < minGap) return;
+      this._lastSliceSent[streamId] = now;
+
+      const maxW = streamId === 1 ? 768 : 400;
+      const outW = Math.min(maxW, rawW);
+      const outH = Math.max(120, Math.round((outW * rawH) / rawW));
+      const cvs = streamId === 1 ? this.liveCanvas : this.capCanvas;
+      if (!cvs) return;
+      if (cvs.width !== outW || cvs.height !== outH) {
+        cvs.width = outW;
+        cvs.height = outH;
+      }
+      cvs.getContext("2d", { alpha: false }).drawImage(frame, 0, 0, outW, outH);
+      if (streamId === 0) {
+        this.vidBusy = true;
+        this.vidFid = (this.vidFid + 1) & 0x7fffffff;
+        this._vidInFlight = this._sliceAndSend(cvs, "vid_batch", this.vidFid, () => gen === genGetter() && isActiveFn())
+          .finally(() => { this.vidBusy = false; });
+      } else {
+        this.liveBusy = true;
+        this.liveFid = (this.liveFid + 1) & 0x7fffffff;
+        this._liveInFlight = this._sliceAndSend(cvs, "live_batch", this.liveFid, () => gen === genGetter() && isActiveFn())
+          .finally(() => { this.liveBusy = false; });
+      }
+      return;
+    }
+
+    // Chế độ 60 FPS siêu mượt qua WebCodecs VP8 + Binary WebSocket
+    if (typeof VideoEncoder !== "undefined" && this._wsReady()) {
+      const maxW = streamId === 1 ? 1280 : 640;
+      const outW = Math.max(16, (Math.min(maxW, rawW) & ~1));
+      const outH = Math.max(16, (Math.round((outW * rawH) / rawW) & ~1));
+      const encState = this._ensureVp8Encoder(streamId, outW, outH);
+      if (encState && encState.encoder && encState.encoder.state === "configured") {
+        if (encState.encoder.encodeQueueSize > 2 || this._ws.bufferedAmount > 262144) return;
+        const now = performance.now();
+        const isKey = !!this._needKey[streamId] || (encState.count % 120 === 0) || (now - encState.lastKeyAt > 2000);
+        try {
+          encState.encoder.encode(frame, { keyFrame: isKey });
+          encState.count++;
+          if (isKey) {
+            this._needKey[streamId] = false;
+            encState.lastKeyAt = now;
+          }
+          return;
+        } catch (e) {
+          this._closeVp8Encoder(streamId);
+        }
+      }
+    }
+
+    // Fallback: Single-frame Binary JPEG qua WebSocket (không cắt 8 dải)
+    if (this._jpgSending[streamId] || !this._wsReady() || this._ws.bufferedAmount > 262144) return;
+    let jcvs = this._jpgCanvas[streamId];
+    if (!jcvs) {
+      jcvs = document.createElement("canvas");
+      this._jpgCanvas[streamId] = jcvs;
+    }
+    const maxW = streamId === 1 ? 960 : 480;
+    const outW = Math.min(maxW, rawW);
+    const outH = Math.max(120, Math.round((outW * rawH) / rawW));
+    if (jcvs.width !== outW || jcvs.height !== outH) {
+      jcvs.width = outW;
+      jcvs.height = outH;
+    }
+    jcvs.getContext("2d", { alpha: false }).drawImage(frame, 0, 0, outW, outH);
+    this._jpgSending[streamId] = true;
+    jcvs.toBlob((blob) => {
+      if (!blob || gen !== genGetter() || !isActiveFn() || !this._wsReady()) {
+        this._jpgSending[streamId] = false;
+        return;
+      }
+      blob.arrayBuffer().then((ab) => {
+        if (gen === genGetter() && isActiveFn() && this._wsReady()) {
+          const pkt = new Uint8Array(6 + ab.byteLength);
+          const dv = new DataView(pkt.buffer);
+          pkt[0] = 0x02;
+          pkt[1] = streamId;
+          dv.setUint16(2, outW, false);
+          dv.setUint16(4, outH, false);
+          pkt.set(new Uint8Array(ab), 6);
+          try { this._ws.send(pkt); } catch (e) {}
+        }
+      }).finally(() => { this._jpgSending[streamId] = false; });
+    }, "image/jpeg", 0.68);
+  }
+
+  _decodeIncomingVp8(streamId, sender, isKey, w, h, tsMs, payload) {
+    if (typeof VideoDecoder === "undefined") return;
+    const sliceKind = streamId === 1 ? "lives" : "vids";
+    const bufKey = `${sliceKind}:${sender}`;
+    const domCvsId = streamId === 1 ? ("live_cvs_" + sender) : ("vid_cvs_" + sender);
+    const hideElId = streamId === 1 ? ("live_wait_" + sender) : ("av_" + sender);
+    const imgId = streamId === 1 ? ("live_img_" + sender) : ("vid_" + sender);
+    const badgeId = streamId === 1 ? ("loss_live_" + sender) : ("loss_vid_" + sender);
+
+    if (this.sliceTrackers[bufKey]) this.sliceTrackers[bufKey].active = false;
+    const badge = document.getElementById(badgeId);
+    if (badge) badge.classList.remove("show");
+
+    let st = this._vp8Decoders[bufKey];
+    if (!st || !st.decoder || st.decoder.state === "closed") {
+      const decState = { decoder: null, gotKey: false };
+      try {
+        const decoder = new VideoDecoder({
+          output: (vframe) => {
+            try {
+              const vis = document.getElementById(domCvsId);
+              if (vis) {
+                const fw = vframe.displayWidth || vframe.codedWidth || w || 640;
+                const fh = vframe.displayHeight || vframe.codedHeight || h || 480;
+                if (vis.width !== fw || vis.height !== fh) {
+                  vis.width = fw;
+                  vis.height = fh;
+                }
+                vis.style.display = "block";
+                vis.getContext("2d", { alpha: false }).drawImage(vframe, 0, 0, fw, fh);
+              }
+              const hEl = document.getElementById(hideElId);
+              if (hEl) hEl.style.display = "none";
+              const imgEl = document.getElementById(imgId);
+              if (imgEl) imgEl.style.display = "none";
+              this._vp8Active[bufKey] = true;
+            } finally {
+              vframe.close();
+            }
+          },
+          error: () => {
+            this._closeVp8Decoder(bufKey);
+            this._sendKeyReqThrottled(sender, streamId);
+          },
+        });
+        decoder.configure({ codec: "vp8", optimizeForLatency: true, hardwareAcceleration: "prefer-software" });
+        decState.decoder = decoder;
+        this._vp8Decoders[bufKey] = decState;
+        st = decState;
+      } catch (e) {
+        return;
+      }
+    }
+
+    if (!st.gotKey) {
+      if (!isKey) {
+        this._sendKeyReqThrottled(sender, streamId);
+        return;
+      }
+      st.gotKey = true;
+    }
+
+    if (st.decoder.decodeQueueSize > 4) {
+      if (!isKey) {
+        st.gotKey = false;
+        this._sendKeyReqThrottled(sender, streamId);
+        return;
+      }
+    }
+
+    try {
+      st.decoder.decode(new EncodedVideoChunk({
+        type: isKey ? "key" : "delta",
+        timestamp: tsMs * 1000,
+        data: payload,
+      }));
+    } catch (e) {
+      this._closeVp8Decoder(bufKey);
+      this._sendKeyReqThrottled(sender, streamId);
+    }
+  }
+
+  _decodeIncomingBinaryJpeg(streamId, sender, payload) {
+    const sliceKind = streamId === 1 ? "lives" : "vids";
+    const bufKey = `${sliceKind}:${sender}`;
+    const domCvsId = streamId === 1 ? ("live_cvs_" + sender) : ("vid_cvs_" + sender);
+    const hideElId = streamId === 1 ? ("live_wait_" + sender) : ("av_" + sender);
+    const imgId = streamId === 1 ? ("live_img_" + sender) : ("vid_" + sender);
+    if (this.sliceTrackers[bufKey]) this.sliceTrackers[bufKey].active = false;
+    const blob = new Blob([payload], { type: "image/jpeg" });
+    if (typeof createImageBitmap !== "undefined") {
+      createImageBitmap(blob).then((bmp) => {
+        try {
+          const vis = document.getElementById(domCvsId);
+          if (vis) {
+            if (vis.width !== bmp.width || vis.height !== bmp.height) {
+              vis.width = bmp.width;
+              vis.height = bmp.height;
+            }
+            vis.style.display = "block";
+            vis.getContext("2d", { alpha: false }).drawImage(bmp, 0, 0);
+          }
+          const hEl = document.getElementById(hideElId);
+          if (hEl) hEl.style.display = "none";
+          const imgEl = document.getElementById(imgId);
+          if (imgEl) imgEl.style.display = "none";
+          this._vp8Active[bufKey] = true;
+        } finally {
+          bmp.close();
+        }
+      }).catch(() => {});
+    }
+  }
+
+  hasActivePeerVideo(sliceKind, sender) {
+    const k = `${sliceKind}:${sender}`;
+    return !!(this.peerBuffers[k] || this._vp8Active[k]);
   }
 
   _attachOffscreenVideo(el) {
@@ -1151,7 +1665,7 @@ class AVEngine {
       try {
         this.localStream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          video: wantVideo ? { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15 } } : false,
+          video: wantVideo ? { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 60, min: 24 } } : false,
         });
       } catch (err) {
         if (wantVideo) {
@@ -1209,6 +1723,13 @@ class AVEngine {
           pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
         }
         const bytes = new Uint8Array(pcm.buffer);
+        if (this._wsReady() && !this._shouldUseSliceMode() && this._ws.bufferedAmount < 131072) {
+          const pkt = new Uint8Array(1 + bytes.length);
+          pkt[0] = 0x03;
+          pkt.set(bytes, 1);
+          try { this._ws.send(pkt); return; } catch (e) {}
+        }
+        if (this._audPending >= 3) return;
         let bin = "";
         for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
         const payload = { kind: "aud", data: btoa(bin) };
@@ -1261,31 +1782,11 @@ class AVEngine {
       this.capCanvas.height = 296;
     }
     this.syncLocalPreviews();
-    if (this.videoTimer) clearInterval(this.videoTimer);
-    this.videoTimer = setInterval(() => {
-      if (!this.active || this.camOff || this.vidBusy) return;
-      if (!this.hiddenVid.srcObject || this.hiddenVid.readyState < 2) return;
-      const vw = this.hiddenVid.videoWidth || 400;
-      const vh = this.hiddenVid.videoHeight || 296;
-      const outW = Math.min(400, vw);
-      const outH = Math.max(120, Math.round((outW * vh) / vw));
-      if (this.capCanvas.width !== outW || this.capCanvas.height !== outH) {
-        this.capCanvas.width = outW;
-        this.capCanvas.height = outH;
-      }
-      const ctx = this.capCanvas.getContext("2d", { alpha: false });
-      ctx.drawImage(this.hiddenVid, 0, 0, outW, outH);
-      this.vidBusy = true;
-      const gen = this._vidGen;
-      this.vidFid = (this.vidFid + 1) & 0x7fffffff;
-      const p = this._sliceAndSend(
-        this.capCanvas,
-        "vid_batch",
-        this.vidFid,
-        () => this.active && !this.camOff && gen === this._vidGen
-      ).finally(() => { this.vidBusy = false; });
-      this._vidInFlight = p;
-    }, 85);
+    if (this.videoTimer) { clearInterval(this.videoTimer); this.videoTimer = null; }
+    if (!this.camOff && this.localStream && this.localStream.getVideoTracks().length > 0) {
+      const vt = this.localStream.getVideoTracks()[0];
+      this._startTrackPump(0, vt, () => this._vidGen, () => this.active && !this.camOff);
+    }
   }
 
   _ensureLiveLoop() {
@@ -1299,45 +1800,36 @@ class AVEngine {
       this.liveCanvas.height = 432;
     }
     this.syncLocalPreviews();
-    if (this.liveTimer) clearInterval(this.liveTimer);
-    this.liveTimer = setInterval(() => {
-      if (!this.livestreaming || this.liveBusy) return;
-      if (!this.liveVid.srcObject || this.liveVid.readyState < 2) return;
-      const vw = this.liveVid.videoWidth || 768;
-      const vh = this.liveVid.videoHeight || 432;
-      const outW = Math.min(768, vw);
-      const outH = Math.max(144, Math.round((outW * vh) / vw));
-      if (this.liveCanvas.width !== outW || this.liveCanvas.height !== outH) {
-        this.liveCanvas.width = outW;
-        this.liveCanvas.height = outH;
-      }
-      const ctx = this.liveCanvas.getContext("2d", { alpha: false });
-      ctx.drawImage(this.liveVid, 0, 0, outW, outH);
-      this.liveBusy = true;
-      const gen = this._liveGen;
-      this.liveFid = (this.liveFid + 1) & 0x7fffffff;
-      const p = this._sliceAndSend(
-        this.liveCanvas,
-        "live_batch",
-        this.liveFid,
-        () => this.livestreaming && gen === this._liveGen
-      ).finally(() => { this.liveBusy = false; });
-      this._liveInFlight = p;
-    }, 95);
+    if (this.liveTimer) { clearInterval(this.liveTimer); this.liveTimer = null; }
+    if (this.livestreaming && this.screenStream && this.screenStream.getVideoTracks().length > 0) {
+      const st = this.screenStream.getVideoTracks()[0];
+      this._startTrackPump(1, st, () => this._liveGen, () => this.livestreaming);
+    }
   }
 
   setDropPreviewRate(rate) {
     const prev = this.dropRate;
     this.dropRate = rate;
     if (prev <= 0 && rate > 0) {
+      this._closeVp8Encoder(0);
+      this._closeVp8Encoder(1);
       if (this.capCanvas && !this.camOff) {
+        if (this.hiddenVid && this.hiddenVid.readyState >= 2) {
+          this.capCanvas.getContext("2d", { alpha: false }).drawImage(this.hiddenVid, 0, 0, this.capCanvas.width, this.capCanvas.height);
+        }
         const b = this._ensureBuffer("self_vids:__SELF__", this.capCanvas.width, this.capCanvas.height);
         b.getContext("2d").drawImage(this.capCanvas, 0, 0);
       }
       if (this.liveCanvas && this.livestreaming) {
+        if (this.liveVid && this.liveVid.readyState >= 2) {
+          this.liveCanvas.getContext("2d", { alpha: false }).drawImage(this.liveVid, 0, 0, this.liveCanvas.width, this.liveCanvas.height);
+        }
         const b = this._ensureBuffer("self_lives:__SELF__", this.liveCanvas.width, this.liveCanvas.height);
         b.getContext("2d").drawImage(this.liveCanvas, 0, 0);
       }
+    } else if (prev > 0 && rate === 0) {
+      this._needKey[0] = true;
+      this._needKey[1] = true;
     }
     this.syncLocalPreviews();
   }
@@ -1440,7 +1932,7 @@ class AVEngine {
     if (this.camOff) {
       if (!this.localStream || this.localStream.getVideoTracks().length === 0) {
         try {
-          const vs = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15 } } });
+          const vs = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 60, min: 24 } } });
           if (!this.localStream) this.localStream = vs;
           else vs.getVideoTracks().forEach(t => this.localStream.addTrack(t));
         } catch (e) {
@@ -1450,16 +1942,21 @@ class AVEngine {
       }
       this.camOff = false;
       this._vidGen++;
+      this._needKey[0] = true;
       this.localStream.getVideoTracks().forEach(t => { t.enabled = true; });
       this.syncLocalPreviews();
+      this._setupVideoLoop();
     } else {
       this.camOff = true;
       this._vidGen++;
+      this._stopTrackPump(0);
       if (this.localStream) this.localStream.getVideoTracks().forEach(t => { t.enabled = false; });
       this.syncLocalPreviews();
       const prev = this._vidInFlight;
       Promise.resolve(prev).finally(() => {
-        if (this.camOff) postMedia({ kind: "vid_off" });
+        if (this.camOff) {
+          if (!this._sendWsControl(0)) postMedia({ kind: "vid_off" });
+        }
       });
     }
     if (this.onActiveChange) this.onActiveChange();
@@ -1474,17 +1971,18 @@ class AVEngine {
       try {
         try {
           this.screenStream = await navigator.mediaDevices.getDisplayMedia({
-            video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 12 } },
+            video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60, min: 30 } },
             audio: true,
           });
         } catch (errAudio) {
           this.screenStream = await navigator.mediaDevices.getDisplayMedia({
-            video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 12 } },
+            video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60, min: 30 } },
             audio: false,
           });
         }
         this.livestreaming = true;
         this._liveGen++;
+        this._needKey[1] = true;
         this.screenStream.getVideoTracks()[0].onended = () => {
           if (this.livestreaming) this.stopLivestream();
         };
@@ -1505,6 +2003,7 @@ class AVEngine {
     const was = this.livestreaming;
     this.livestreaming = false;
     this._liveGen++;
+    this._stopTrackPump(1);
     if (this.liveTimer) { clearInterval(this.liveTimer); this.liveTimer = null; }
     if (this.screenStream) {
       this.screenStream.getTracks().forEach(t => t.stop());
@@ -1514,7 +2013,9 @@ class AVEngine {
     if (was) {
       const prev = this._liveInFlight;
       Promise.resolve(prev).finally(() => {
-        if (!this.livestreaming) postMedia({ kind: "live_stop" });
+        if (!this.livestreaming) {
+          if (!this._sendWsControl(1)) postMedia({ kind: "live_stop" });
+        }
       });
       if (this.onLiveStateChange) this.onLiveStateChange(false);
     }
@@ -1525,7 +2026,7 @@ class AVEngine {
     return this.toggleLivestream();
   }
 
-  playIncomingAudio(sender, b64) {
+  _playIncomingPcmBuffer(sender, pcmArrayBuffer) {
     if ((!this.active && !this.canHear) || this.deafened) return;
     try {
       if (!this.playCtx) {
@@ -1533,10 +2034,8 @@ class AVEngine {
         this.playCtx = new AC({ sampleRate: 16000 });
       }
       if (this.playCtx.state === "suspended") this.playCtx.resume().catch(() => {});
-      const bin = atob(b64);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      const pcm = new Int16Array(bytes.buffer);
+      const pcm = new Int16Array(pcmArrayBuffer);
+      if (pcm.length === 0) return;
       const floats = new Float32Array(pcm.length);
       for (let i = 0; i < pcm.length; i++) floats[i] = pcm[i] / 32768.0;
 
@@ -1558,6 +2057,16 @@ class AVEngine {
         clearTimeout(tile._spkTimer);
         tile._spkTimer = setTimeout(() => tile.classList.remove("speaking"), 260);
       }
+    } catch (e) {}
+  }
+
+  playIncomingAudio(sender, b64) {
+    if ((!this.active && !this.canHear) || this.deafened) return;
+    try {
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      this._playIncomingPcmBuffer(sender, bytes.buffer);
     } catch (e) {}
   }
 
@@ -1591,6 +2100,18 @@ class AVEngine {
     if (hideElId) {
       const hEl = document.getElementById(hideElId);
       if (hEl) hEl.style.display = "none";
+    }
+  }
+
+  snapshotVisibleCanvases() {
+    for (const key of Object.keys(this._vp8Active || {})) {
+      const isLive = key.startsWith("lives:");
+      const sender = key.slice(isLive ? 6 : 5);
+      const vis = document.getElementById(isLive ? ("live_cvs_" + sender) : ("vid_cvs_" + sender));
+      if (vis && vis.width > 0 && vis.height > 0 && vis.style.display !== "none") {
+        const buf = this._ensureBuffer(key, vis.width, vis.height);
+        buf.getContext("2d", { alpha: false }).drawImage(vis, 0, 0);
+      }
     }
   }
 
@@ -1654,6 +2175,7 @@ class AVEngine {
     const bufKey = `${sliceKind}:${sender}`;
     delete this.peerBuffers[bufKey];
     delete this._pendingBlits[bufKey];
+    this._closeVp8Decoder(bufKey);
     if (this.sliceTrackers[bufKey]) {
       this.sliceTrackers[bufKey].active = false;
       delete this.sliceTrackers[bufKey];
@@ -1664,10 +2186,14 @@ class AVEngine {
   }
 
   clearAllPeerStreams() {
+    for (const k of Object.keys(this._vp8Decoders)) {
+      this._closeVp8Decoder(k);
+    }
     this.peerBuffers = {};
     this.sliceTrackers = {};
     this._pendingBlits = {};
     this._frameDecoders = {};
+    this._vp8Active = {};
   }
 
   _checkStreamFreeze() {
@@ -1851,6 +2377,7 @@ class AVEngine {
     this.active = false;
     this.camOff = true;
     this._vidGen++;
+    this._stopTrackPump(0);
     this.vidBusy = false;
     this._audPending = 0;
     if (!keepLivestream) {
@@ -1980,6 +2507,201 @@ class BufferedLineReader:
             self._buf.extend(chunk)
 
 
+def _ws_recv_exact(sock: socket.socket, n: int) -> bytes | None:
+    if n <= 0:
+        return b""
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def ws_pack_frame(opcode: int, payload: bytes) -> bytes:
+    n = len(payload)
+    first = 0x80 | (opcode & 0x0F)
+    if n < 126:
+        header = struct.pack("!BB", first, n)
+    elif n <= 0xFFFF:
+        header = struct.pack("!BBH", first, 126, n)
+    else:
+        header = struct.pack("!BBQ", first, 127, n)
+    return header + payload
+
+
+def ws_recv_frame(
+    sock: socket.socket,
+    max_bytes: int = 4 * 1024 * 1024,
+    on_ping: Callable[[bytes], None] | None = None,
+) -> tuple[int, bytes] | None:
+    chunks: list[bytes] = []
+    first_opcode = -1
+    total = 0
+    while True:
+        hdr = _ws_recv_exact(sock, 2)
+        if hdr is None:
+            return None
+        b0, b1 = hdr[0], hdr[1]
+        fin = (b0 & 0x80) != 0
+        opcode = b0 & 0x0F
+        masked = (b1 & 0x80) != 0
+        length = b1 & 0x7F
+        if length == 126:
+            ext = _ws_recv_exact(sock, 2)
+            if ext is None:
+                return None
+            length = struct.unpack("!H", ext)[0]
+        elif length == 127:
+            ext = _ws_recv_exact(sock, 8)
+            if ext is None:
+                return None
+            length = struct.unpack("!Q", ext)[0]
+        if length > max_bytes or total + length > max_bytes:
+            return None
+        if masked:
+            mask = _ws_recv_exact(sock, 4)
+            if mask is None:
+                return None
+        else:
+            mask = b""
+        data = _ws_recv_exact(sock, length)
+        if data is None:
+            return None
+        if masked and length > 0:
+            full_mask = (mask * ((length + 3) // 4))[:length]
+            data = (int.from_bytes(data, "little") ^ int.from_bytes(full_mask, "little")).to_bytes(length, "little")
+
+        if opcode == 0x8:
+            return None
+        if opcode == 0x9:
+            if on_ping is not None:
+                on_ping(data)
+            else:
+                try:
+                    sock.sendall(ws_pack_frame(0xA, data))
+                except OSError:
+                    return None
+            continue
+        if opcode == 0xA:
+            continue
+
+        if first_opcode == -1:
+            first_opcode = opcode
+        chunks.append(data)
+        total += length
+        if fin:
+            return first_opcode, (chunks[0] if len(chunks) == 1 else b"".join(chunks))
+
+
+class _WSClient:
+    """Kênh WebSocket nhị phân đẩy media 60 FPS từ Python tới trình duyệt cục bộ không khóa luồng TCP."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self._cond = threading.Condition()
+        self._closed = False
+        self._ctrl: collections.deque[bytes] = collections.deque()
+        self._aud: collections.deque[bytes] = collections.deque(maxlen=24)
+        self._vp8: dict[tuple[str, int], collections.deque[tuple[bool, bytes]]] = {}
+        self._vp8_wait_key: set[tuple[str, int]] = set()
+        self._jpg: dict[tuple[str, int], bytes] = {}
+        threading.Thread(target=self._writer, daemon=True).start()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._ctrl.clear()
+            self._aud.clear()
+            self._vp8.clear()
+            self._jpg.clear()
+            self._cond.notify_all()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def send_pong(self, data: bytes) -> None:
+        frame = ws_pack_frame(0xA, data)
+        with self._cond:
+            if not self._closed:
+                self._ctrl.append(frame)
+                self._cond.notify()
+
+    def push(self, kind: str, payload: bytes, stream_key: tuple[str, int] | None = None, is_key: bool = False) -> None:
+        frame = ws_pack_frame(0x2, payload)
+        with self._cond:
+            if self._closed:
+                return
+            if kind == "ctrl":
+                if stream_key is not None:
+                    self._vp8.pop(stream_key, None)
+                    self._vp8_wait_key.discard(stream_key)
+                    self._jpg.pop(stream_key, None)
+                self._ctrl.append(frame)
+            elif kind == "aud":
+                self._aud.append(frame)
+            elif kind == "vp8" and stream_key is not None:
+                q = self._vp8.setdefault(stream_key, collections.deque())
+                if is_key:
+                    q.clear()
+                    self._vp8_wait_key.discard(stream_key)
+                    q.append((True, frame))
+                else:
+                    if stream_key in self._vp8_wait_key:
+                        return
+                    if len(q) >= 24:
+                        q.clear()
+                        self._vp8_wait_key.add(stream_key)
+                        return
+                    q.append((False, frame))
+            elif kind == "jpg" and stream_key is not None:
+                self._jpg[stream_key] = frame
+            self._cond.notify()
+
+    def _has_work(self) -> bool:
+        return bool(self._ctrl or self._aud or self._vp8 or self._jpg)
+
+    def _pop_next(self) -> bytes | None:
+        if self._ctrl:
+            out = b"".join(self._ctrl)
+            self._ctrl.clear()
+            return out
+        if self._aud:
+            chunks: list[bytes] = []
+            while self._aud and len(chunks) < 4:
+                chunks.append(self._aud.popleft())
+            return b"".join(chunks)
+        if self._vp8:
+            sk = next(iter(self._vp8))
+            q = self._vp8.pop(sk)
+            _, frame = q.popleft()
+            if q:
+                self._vp8[sk] = q
+            return frame
+        if self._jpg:
+            sk = next(iter(self._jpg))
+            return self._jpg.pop(sk)
+        return None
+
+    def _writer(self) -> None:
+        while True:
+            with self._cond:
+                while not self._closed and not self._has_work():
+                    self._cond.wait()
+                if self._closed:
+                    return
+                data = self._pop_next()
+            if not data:
+                continue
+            try:
+                self.sock.sendall(data)
+            except OSError:
+                self.close()
+                return
+
+
 class WebUIController:
     """Quản lý trạng thái sự kiện & kênh media tốc độ cao cho Desktop Web UI."""
 
@@ -1990,14 +2712,18 @@ class WebUIController:
         on_media: Callable[[dict[str, Any]], None] | None = None,
         on_drop_file: Callable[[str, bytes], dict[str, Any]] | None = None,
         on_shutdown: Callable[[], None] | None = None,
+        on_binary_media: Callable[[bytes], None] | None = None,
     ) -> None:
         self.html_content = html_content.encode("utf-8")
         self.on_action = on_action
         self.on_media = on_media
+        self.on_binary_media = on_binary_media
         self.on_drop_file = on_drop_file
         self.on_shutdown = on_shutdown
 
         self._lock = threading.Condition()
+        self._ws_lock = threading.Lock()
+        self._ws_clients: set[_WSClient] = set()
         self._seq = 1
         self._media_seq = 0
         self._events: list[dict[str, Any]] = []
@@ -2010,6 +2736,63 @@ class WebUIController:
         self._last_poll_at = time.monotonic()
         self._close_beacon_at: float | None = None
         self._has_seen_browser = False
+
+    def register_ws(self, client_ws: _WSClient) -> None:
+        with self._ws_lock:
+            self._ws_clients.add(client_ws)
+
+    def unregister_ws(self, client_ws: _WSClient) -> None:
+        with self._ws_lock:
+            self._ws_clients.discard(client_ws)
+
+    def has_ws_client(self) -> bool:
+        with self._ws_lock:
+            return bool(self._ws_clients)
+
+    def push_ws_binary(
+        self,
+        kind: str,
+        payload: bytes,
+        stream_key: tuple[str, int] | None = None,
+        is_key: bool = False,
+    ) -> bool:
+        with self._ws_lock:
+            targets = list(self._ws_clients)
+        if not targets:
+            return False
+        for ws in targets:
+            ws.push(kind, payload, stream_key=stream_key, is_key=is_key)
+        return True
+
+    def push_vp8_frame(
+        self,
+        sender: str,
+        stream_id: int,
+        is_key: bool,
+        w: int,
+        h: int,
+        ts_ms: int,
+        raw_vp8: bytes,
+    ) -> bool:
+        sbytes = sender.encode("utf-8")[:255]
+        hdr = struct.pack("!BBBHHIB", 0x11, stream_id & 1, 1 if is_key else 0, w & 0xFFFF, h & 0xFFFF, ts_ms & 0xFFFFFFFF, len(sbytes))
+        return self.push_ws_binary("vp8", hdr + sbytes + raw_vp8, stream_key=(sender, stream_id), is_key=is_key)
+
+    def push_jpeg_frame(self, sender: str, stream_id: int, w: int, h: int, raw_jpg: bytes) -> bool:
+        sbytes = sender.encode("utf-8")[:255]
+        hdr = struct.pack("!BBHHB", 0x12, stream_id & 1, w & 0xFFFF, h & 0xFFFF, len(sbytes))
+        return self.push_ws_binary("jpg", hdr + sbytes + raw_jpg, stream_key=(sender, stream_id))
+
+    def push_pcm_audio(self, sender: str, raw_pcm: bytes) -> bool:
+        sbytes = sender.encode("utf-8")[:255]
+        hdr = struct.pack("!BB", 0x13, len(sbytes))
+        return self.push_ws_binary("aud", hdr + sbytes + raw_pcm)
+
+    def push_ws_control(self, cmd: int, sender: str = "") -> bool:
+        sbytes = sender.encode("utf-8")[:255]
+        hdr = struct.pack("!BBB", 0x14, cmd & 0xFF, len(sbytes))
+        skey = (sender, 0 if cmd == 0 else 1) if cmd in (0, 1) else None
+        return self.push_ws_binary("ctrl", hdr + sbytes, stream_key=skey)
 
     def set_state(self, **updates: Any) -> None:
         with self._lock:
@@ -2144,6 +2927,11 @@ class WebUIController:
         with self._lock:
             self._closed = True
             self._lock.notify_all()
+        with self._ws_lock:
+            clients_ws = list(self._ws_clients)
+            self._ws_clients.clear()
+        for ws in clients_ws:
+            ws.close()
         if self.on_shutdown is not None:
             self.on_shutdown()
 
@@ -2247,6 +3035,42 @@ def run_desktop_web_app(
                 self.send_header("Content-Length", str(len(controller.html_content)))
                 self.end_headers()
                 self.wfile.write(controller.html_content)
+                return
+
+            if parsed.path == "/ws/media" and self.headers.get("Upgrade", "").lower() == "websocket":
+                ws_key = self.headers.get("Sec-WebSocket-Key", "").strip()
+                if not ws_key:
+                    self._send_json({"ok": False}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                accept = base64.b64encode(
+                    hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+                ).decode("ascii")
+                resp = (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode("ascii")
+                self.connection.sendall(resp)
+                self.close_connection = True
+                ws_client = _WSClient(self.connection)
+                controller.register_ws(ws_client)
+                try:
+                    while not controller._closed:
+                        res = ws_recv_frame(self.connection, on_ping=ws_client.send_pong)
+                        if res is None:
+                            break
+                        opcode, payload = res
+                        if opcode == 0x2 and controller.on_binary_media is not None:
+                            try:
+                                controller.on_binary_media(payload)
+                            except Exception:
+                                pass
+                except (ConnectionError, OSError):
+                    pass
+                finally:
+                    controller.unregister_ws(ws_client)
+                    ws_client.close()
                 return
 
             if parsed.path == "/api/events":

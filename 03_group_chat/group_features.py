@@ -123,7 +123,11 @@ class RoomCoordinator:
             "streamers": sorted(self.live_streamers),
             "watchers": {k: sorted(v) for k, v in self.live_watchers.items()},
             "flags": {k: dict(v) for k, v in self.voice_flags.items()},
+            "server_drop_rate": self.ingress_drop_rate,
         }
+
+    def sync_call_state(self) -> None:
+        self._push_call_sync()
 
     def _push_call_sync(self) -> None:
         with self.lock:
@@ -224,15 +228,35 @@ class RoomCoordinator:
             else:
                 self._dispatch_user_media(target, m_kind, sender, 0, out_line)
 
+    def _request_keyframe_from(self, target_sender: str, requester: str, stream_id: int) -> None:
+        if not target_sender or target_sender == requester:
+            return
+        if target_sender == "Admin":
+            self.on_admin_media("keyreq", requester, "", stream_id=stream_id)
+        else:
+            self._dispatch_user_media(target_sender, "keyreq", requester, stream_id, f"AV_KEYREQ|{requester}|{stream_id}")
+
     def handle_call_proto(self, sender: str, line: str) -> bool:
         if line.startswith("CALL_JOIN|"):
             mode = "video" if line.split("|", 1)[1] == "video" else "voice"
+            existing_cams: list[str] = []
+            existing_lives: list[str] = []
             with self.lock:
                 self.call_members[sender] = mode
                 flags = self.voice_flags.setdefault(sender, {"muted": False, "cam": mode == "video", "live": False})
                 flags["cam"] = mode == "video"
                 flags["live"] = sender in self.live_streamers
+                for m, f in self.voice_flags.items():
+                    if m != sender and f.get("cam"):
+                        existing_cams.append(m)
+                for s in self.live_streamers:
+                    if s != sender:
+                        existing_lives.append(s)
             self._push_call_sync()
+            for m in existing_cams:
+                self._request_keyframe_from(m, sender, 0)
+            for s in existing_lives:
+                self._request_keyframe_from(s, sender, 1)
             msg = f"{sender} đã tham gia kênh {'Video' if mode == 'video' else 'Thoại'}."
             self.broadcast_all(f"[HỆ THỐNG] {msg}")
             self.on_admin_event("sys", text=msg)
@@ -327,12 +351,16 @@ class RoomCoordinator:
         if line.startswith("LIVE_WATCH|"):
             streamer = line.split("|", 1)[1].strip()
             if streamer and streamer != sender:
+                is_live_now = False
                 with self.lock:
                     if streamer in self.live_streamers:
                         self.live_watchers.setdefault(streamer, set()).add(sender)
+                        is_live_now = True
                     if streamer in self.live_unwatched:
                         self.live_unwatched[streamer].discard(sender)
                 self._push_call_sync()
+                if is_live_now:
+                    self._request_keyframe_from(streamer, sender, 1)
             return True
 
         if line.startswith("LIVE_UNWATCH|"):
@@ -347,6 +375,84 @@ class RoomCoordinator:
                 self.on_admin_media("live", streamer, "")
             else:
                 self._dispatch_user_media(sender, "live_clear", streamer, 0, f"AV_LIVE|{streamer}|")
+            return True
+
+        if line.startswith("AV_KEYREQ|"):
+            parts = line.split("|", 2)
+            if len(parts) == 3:
+                target_sender = parts[1].strip()
+                try:
+                    sid = int(parts[2])
+                except ValueError:
+                    sid = 0
+                self._request_keyframe_from(target_sender, sender, sid)
+            return True
+
+        if line.startswith("AV_VP8|"):
+            parts = line.split("|", 6)
+            if len(parts) == 7:
+                if self._should_drop_client_pkt(sender):
+                    return True
+                _, sid_s, key_s, w_s, h_s, ts_s, b64 = parts
+                sid = 1 if sid_s == "1" else 0
+                is_key = key_s == "1"
+                with self.lock:
+                    if sid == 1:
+                        unwatched = self.live_unwatched.get(sender, set())
+                        tset = set(self.live_watchers.get(sender, set()))
+                        if sender in self.live_streamers:
+                            for m in self.call_members:
+                                if m != sender and m not in unwatched:
+                                    tset.add(m)
+                        tset.discard(sender)
+                        targets = list(tset)
+                    else:
+                        targets = [name for name in self.call_members if name != sender]
+                out_line = f"AV_VP8|{sender}|{sid_s}|{key_s}|{w_s}|{h_s}|{ts_s}|{b64}"
+                m_kind = "vp8_live" if sid == 1 else "vp8_cam"
+                key_flag = 1 if is_key else 0
+                for target in targets:
+                    if target == "Admin":
+                        self.on_admin_media(
+                            "vp8",
+                            sender,
+                            b64,
+                            stream_id=sid,
+                            is_key=is_key,
+                            w=int(w_s),
+                            h=int(h_s),
+                            ts_ms=int(ts_s),
+                        )
+                    else:
+                        self._dispatch_user_media(target, m_kind, sender, key_flag, out_line)
+            return True
+
+        if line.startswith("AV_JPG|"):
+            parts = line.split("|", 4)
+            if len(parts) == 5:
+                if self._should_drop_client_pkt(sender):
+                    return True
+                _, sid_s, w_s, h_s, b64 = parts
+                sid = 1 if sid_s == "1" else 0
+                with self.lock:
+                    if sid == 1:
+                        unwatched = self.live_unwatched.get(sender, set())
+                        tset = set(self.live_watchers.get(sender, set()))
+                        if sender in self.live_streamers:
+                            for m in self.call_members:
+                                if m != sender and m not in unwatched:
+                                    tset.add(m)
+                        tset.discard(sender)
+                        targets = list(tset)
+                    else:
+                        targets = [name for name in self.call_members if name != sender]
+                out_line = f"AV_JPG|{sender}|{sid_s}|{w_s}|{h_s}|{b64}"
+                m_kind = "jpg_live" if sid == 1 else "jpg_cam"
+                for target in targets:
+                    if target == "Admin":
+                        self.on_admin_media("jpg", sender, b64, stream_id=sid, w=int(w_s), h=int(h_s))
+                    else:
+                        self._dispatch_user_media(target, m_kind, sender, 0, out_line)
             return True
 
         if line.startswith("AV_AUD|"):
@@ -1350,7 +1456,7 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
             <div class="video-label">🖥️ ${{escHtml(item.name)}} (Bạn đang Live)</div>`;
         }} else {{
           const cached = cachedLiveFrames[item.name] || "";
-          const hasBuf = !!av.peerBuffers["lives:" + item.name];
+          const hasBuf = av.hasActivePeerVideo("lives", item.name);
           tile.innerHTML = `
             <span class="live-badge"><span class="live-badge-dot"></span>LIVE</span>
             <span id="loss_live_${{escHtml(item.name)}}" class="loss-badge"></span>
@@ -1373,7 +1479,7 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
             <div class="video-label">${{escHtml(item.name)}} (Bạn)${{item.muted ? ' 🔇' : ''}}</div>`;
         }} else {{
           const cached = cachedVidFrames[item.name] || "";
-          const hasBuf = !!av.peerBuffers["vids:" + item.name];
+          const hasBuf = av.hasActivePeerVideo("vids", item.name);
           tile.innerHTML = `
             <span id="loss_vid_${{escHtml(item.name)}}" class="loss-badge"></span>
             <span class="tile-zoom-hint">${{isFocused ? 'Thu về lưới' : 'Phóng to'}}</span>
@@ -1415,6 +1521,7 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
       lastStageSig = sig;
 
       const grid = document.getElementById("videoGrid");
+      av.snapshotVisibleCanvases();
       grid.innerHTML = "";
       if (focusItem) {{
         grid.className = "video-grid has-spotlight";
@@ -1627,6 +1734,9 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
       else renderMembers();
 
       const liveStreamers = new Set((st.live || {{}}).streamers || []);
+      if (st.live && typeof st.live.server_drop_rate === "number") {{
+        av.setServerDropRate(st.live.server_drop_rate);
+      }}
       for (const w of Array.from(watchingSet)) {{
         if (!liveStreamers.has(w)) watchingSet.delete(w);
       }}
@@ -1640,7 +1750,8 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
       for (const k of Object.keys(cachedLiveFrames)) {{
         if (!liveStreamers.has(k)) delete cachedLiveFrames[k];
       }}
-      for (const key of Object.keys(av.peerBuffers)) {{
+      const activeKeys = new Set([...Object.keys(av.peerBuffers), ...Object.keys(av._vp8Active || {{}})]);
+      for (const key of activeKeys) {{
         if (key.startsWith("vids:")) {{
           const peer = key.slice(5);
           if (!callSetNow.has(peer) || (liveFlags[peer] && liveFlags[peer].cam === false)) {{

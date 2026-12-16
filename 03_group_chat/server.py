@@ -12,9 +12,11 @@ Protocol:
 
 from __future__ import annotations
 
+import base64
 import collections
 import random
 import socket
+import struct
 import sys
 import threading
 from typing import Any, Callable
@@ -63,6 +65,8 @@ class ClientMediaOutbox:
         self._closed = False
         self._clears: collections.deque[bytes] = collections.deque()
         self._aud: collections.deque[bytes] = collections.deque(maxlen=24)
+        self._vp8_queues: dict[tuple[str, str], collections.deque[tuple[bool, bytes]]] = {}
+        self._vp8_wait_key: set[tuple[str, str]] = set()
         self._active_fid: dict[tuple[str, str], int] = {}
         self._finishing_slices: dict[tuple[str, str], list[bytes]] = {}
         self._pending_frame: dict[tuple[str, str], tuple[int, list[bytes]]] = {}
@@ -74,6 +78,8 @@ class ClientMediaOutbox:
             self._closed = True
             self._clears.clear()
             self._aud.clear()
+            self._vp8_queues.clear()
+            self._vp8_wait_key.clear()
             self._finishing_slices.clear()
             self._pending_frame.clear()
             self._single_frames.clear()
@@ -85,14 +91,37 @@ class ClientMediaOutbox:
                 return
             if media_kind == "aud":
                 self._aud.append(encoded)
+            elif media_kind == "keyreq":
+                self._clears.append(encoded)
             elif media_kind in ("vid_clear", "live_clear"):
                 s_kind = "vids" if media_kind == "vid_clear" else "lives"
                 l_kind = "vid" if media_kind == "vid_clear" else "live"
+                v_kind = "vp8_cam" if media_kind == "vid_clear" else "vp8_live"
+                j_kind = "jpg_cam" if media_kind == "vid_clear" else "jpg_live"
                 self._active_fid.pop((s_kind, sender), None)
                 self._finishing_slices.pop((s_kind, sender), None)
                 self._pending_frame.pop((s_kind, sender), None)
                 self._single_frames.pop((l_kind, sender), None)
+                self._single_frames.pop((j_kind, sender), None)
+                self._vp8_queues.pop((v_kind, sender), None)
+                self._vp8_wait_key.discard((v_kind, sender))
                 self._clears.append(encoded)
+            elif media_kind in ("vp8_cam", "vp8_live"):
+                skey = (media_kind, sender)
+                is_key = fid == 1
+                q = self._vp8_queues.setdefault(skey, collections.deque())
+                if is_key:
+                    q.clear()
+                    self._vp8_wait_key.discard(skey)
+                    q.append((True, encoded))
+                else:
+                    if skey in self._vp8_wait_key:
+                        return
+                    if len(q) >= 24:
+                        q.clear()
+                        self._vp8_wait_key.add(skey)
+                        return
+                    q.append((False, encoded))
             elif media_kind in ("vids", "lives"):
                 skey = (media_kind, sender)
                 act = self._active_fid.get(skey, -1)
@@ -117,6 +146,7 @@ class ClientMediaOutbox:
         return bool(
             self._clears
             or self._aud
+            or self._vp8_queues
             or self._finishing_slices
             or self._pending_frame
             or self._single_frames
@@ -132,6 +162,13 @@ class ClientMediaOutbox:
             while self._aud and len(chunks) < 4:
                 chunks.append(self._aud.popleft())
             return b"".join(chunks)
+        if self._vp8_queues:
+            skey = next(iter(self._vp8_queues))
+            q = self._vp8_queues.pop(skey)
+            _, frame_bytes = q.popleft()
+            if q:
+                self._vp8_queues[skey] = q
+            return frame_bytes
         if self._finishing_slices:
             skey = next(iter(self._finishing_slices))
             return b"".join(self._finishing_slices.pop(skey))
@@ -433,6 +470,7 @@ class GroupChatServerApp:
             build_group_html("server", PORT, MAX_CLIENTS),
             on_action=self.handle_action,
             on_media=self.handle_media,
+            on_binary_media=self.handle_binary_media,
             on_shutdown=self.shutdown,
         )
         self.coordinator = RoomCoordinator(
@@ -475,7 +513,91 @@ class GroupChatServerApp:
         broadcast(line, on_event=self._on_event, coordinator=self.coordinator)
 
     def _on_admin_media(self, kind: str, sender: str, data: str, **meta: Any) -> None:
+        if kind == "vp8":
+            if self.ui.has_ws_client():
+                try:
+                    raw = base64.b64decode(data)
+                    self.ui.push_vp8_frame(
+                        sender,
+                        int(meta.get("stream_id", 0)),
+                        bool(meta.get("is_key", False)),
+                        int(meta.get("w", 640)),
+                        int(meta.get("h", 480)),
+                        int(meta.get("ts_ms", 0)),
+                        raw,
+                    )
+                except Exception:
+                    pass
+            return
+        if kind == "jpg":
+            if self.ui.has_ws_client():
+                try:
+                    raw = base64.b64decode(data)
+                    self.ui.push_jpeg_frame(
+                        sender,
+                        int(meta.get("stream_id", 0)),
+                        int(meta.get("w", 640)),
+                        int(meta.get("h", 480)),
+                        raw,
+                    )
+                except Exception:
+                    pass
+            return
+        if kind == "keyreq":
+            sid = int(meta.get("stream_id", 0))
+            self.ui.push_ws_control(3 if sid == 1 else 2, sender)
+            return
+        if kind == "aud" and self.ui.has_ws_client():
+            try:
+                self.ui.push_pcm_audio(sender, base64.b64decode(data))
+                return
+            except Exception:
+                pass
+        if kind in ("vid", "live") and not data:
+            self.ui.push_ws_control(0 if kind == "vid" else 1, sender)
         self.ui.emit_media(kind, sender=sender, data=data, **meta)
+
+    def handle_binary_media(self, payload: bytes) -> None:
+        if not payload:
+            return
+        mtype = payload[0]
+        if mtype == 0x01 and len(payload) > 11:
+            _, sid, is_key, w, h, ts_ms = struct.unpack("!BBBHHI", payload[:11])
+            if self._should_drop_tx():
+                self.rx_dropped_pkts += 1
+            else:
+                self.rx_accepted_pkts += 1
+                b64 = base64.b64encode(payload[11:]).decode("ascii")
+                self.coordinator.handle_call_proto("Admin", f"AV_VP8|{sid}|{is_key}|{w}|{h}|{ts_ms}|{b64}")
+            self._push_drop_stats()
+        elif mtype == 0x02 and len(payload) > 6:
+            _, sid, w, h = struct.unpack("!BBHH", payload[:6])
+            if self._should_drop_tx():
+                self.rx_dropped_pkts += 1
+            else:
+                self.rx_accepted_pkts += 1
+                b64 = base64.b64encode(payload[6:]).decode("ascii")
+                self.coordinator.handle_call_proto("Admin", f"AV_JPG|{sid}|{w}|{h}|{b64}")
+            self._push_drop_stats()
+        elif mtype == 0x03 and len(payload) > 1:
+            if self._should_drop_tx():
+                self.rx_dropped_pkts += 1
+            else:
+                self.rx_accepted_pkts += 1
+                b64 = base64.b64encode(payload[1:]).decode("ascii")
+                self.coordinator.handle_call_proto("Admin", f"AV_AUD|{b64}")
+            self._push_drop_stats()
+        elif mtype == 0x04 and len(payload) >= 2:
+            cmd = payload[1]
+            target = payload[2:].decode("utf-8", errors="ignore").strip()
+            if cmd == 0:
+                self.coordinator.handle_call_proto("Admin", "AV_VID|")
+            elif cmd == 1:
+                self.coordinator.handle_call_proto("Admin", "LIVE_STOP")
+            elif cmd == 2 and target:
+                self.coordinator.handle_call_proto("Admin", f"AV_KEYREQ|{target}|0")
+            elif cmd == 3 and target:
+                self.coordinator.handle_call_proto("Admin", f"AV_KEYREQ|{target}|1")
 
     def _should_drop_tx(self) -> bool:
         rate = self.rx_drop_rate
@@ -592,6 +714,7 @@ class GroupChatServerApp:
                 self.coordinator.ingress_accepted = 0
                 self.coordinator.ingress_dropped = 0
             self._push_drop_stats()
+            self.coordinator.sync_call_state()
             return {"ok": True, "rate": self.rx_drop_rate}
 
         if action == "call_join":

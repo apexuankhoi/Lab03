@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import collections
 import json
 import random
 import socket
+import struct
 import sys
 import threading
 from typing import Any
@@ -113,6 +115,8 @@ class OutboundMediaWorker:
         self._closed = False
         self._clears: collections.deque[bytes] = collections.deque()
         self._aud: collections.deque[bytes] = collections.deque(maxlen=20)
+        self._vp8: dict[int, collections.deque[tuple[bool, bytes]]] = {}
+        self._vp8_wait_key: set[int] = set()
         self._frames: dict[str, bytes] = {}
         threading.Thread(target=self._loop, daemon=True).start()
 
@@ -121,6 +125,8 @@ class OutboundMediaWorker:
             self._closed = True
             self._clears.clear()
             self._aud.clear()
+            self._vp8.clear()
+            self._vp8_wait_key.clear()
             self._frames.clear()
             self._cond.notify_all()
 
@@ -129,6 +135,25 @@ class OutboundMediaWorker:
             if not self._closed:
                 self._aud.append(payload)
                 self._cond.notify()
+
+    def put_vp8(self, stream_id: int, is_key: bool, payload: bytes) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            q = self._vp8.setdefault(stream_id, collections.deque())
+            if is_key:
+                q.clear()
+                self._vp8_wait_key.discard(stream_id)
+                q.append((True, payload))
+            else:
+                if stream_id in self._vp8_wait_key:
+                    return
+                if len(q) >= 24:
+                    q.clear()
+                    self._vp8_wait_key.add(stream_id)
+                    return
+                q.append((False, payload))
+            self._cond.notify()
 
     def put_frame(self, stream_key: str, payload: bytes) -> None:
         with self._cond:
@@ -140,13 +165,19 @@ class OutboundMediaWorker:
         with self._cond:
             if not self._closed:
                 self._frames.pop(stream_key, None)
+                if stream_key == "vid":
+                    self._vp8.pop(0, None)
+                    self._vp8_wait_key.discard(0)
+                elif stream_key == "live":
+                    self._vp8.pop(1, None)
+                    self._vp8_wait_key.discard(1)
                 self._clears.append(payload)
                 self._cond.notify()
 
     def _loop(self) -> None:
         while True:
             with self._cond:
-                while not self._closed and not (self._clears or self._aud or self._frames):
+                while not self._closed and not (self._clears or self._aud or self._vp8 or self._frames):
                     self._cond.wait()
                 if self._closed:
                     return
@@ -158,6 +189,12 @@ class OutboundMediaWorker:
                     while self._aud and len(items) < 4:
                         items.append(self._aud.popleft())
                     chunk = b"".join(items)
+                elif self._vp8:
+                    sid = next(iter(self._vp8))
+                    q = self._vp8.pop(sid)
+                    _, chunk = q.popleft()
+                    if q:
+                        self._vp8[sid] = q
                 else:
                     k = next(iter(self._frames))
                     chunk = self._frames.pop(k)
@@ -207,6 +244,7 @@ class GroupChatClientApp:
             build_group_html("client", PORT, 20),
             on_action=self.handle_action,
             on_media=self.handle_media,
+            on_binary_media=self.handle_binary_media,
             on_shutdown=self.close_socket,
         )
         self.ui.set_state(
@@ -247,6 +285,52 @@ class GroupChatClientApp:
             tx_sent=self.tx_sent_pkts,
             tx_dropped=self.tx_dropped_pkts,
         )
+
+    def handle_binary_media(self, payload: bytes) -> None:
+        if not self.connected or not payload:
+            return
+        with self.lock:
+            outbox = self.outbox
+        if outbox is None:
+            return
+        mtype = payload[0]
+        if mtype == 0x01 and len(payload) > 11:
+            _, sid, is_key, w, h, ts_ms = struct.unpack("!BBBHHI", payload[:11])
+            if self._should_drop_tx():
+                self.tx_dropped_pkts += 1
+            else:
+                b64 = base64.b64encode(payload[11:]).decode("ascii")
+                outbox.put_vp8(sid, bool(is_key), encode_line(f"AV_VP8|{sid}|{is_key}|{w}|{h}|{ts_ms}|{b64}"))
+                self.tx_sent_pkts += 1
+            self._push_drop_stats()
+        elif mtype == 0x02 and len(payload) > 6:
+            _, sid, w, h = struct.unpack("!BBHH", payload[:6])
+            if self._should_drop_tx():
+                self.tx_dropped_pkts += 1
+            else:
+                b64 = base64.b64encode(payload[6:]).decode("ascii")
+                outbox.put_frame("live" if sid == 1 else "vid", encode_line(f"AV_JPG|{sid}|{w}|{h}|{b64}"))
+                self.tx_sent_pkts += 1
+            self._push_drop_stats()
+        elif mtype == 0x03 and len(payload) > 1:
+            if self._should_drop_tx():
+                self.tx_dropped_pkts += 1
+            else:
+                b64 = base64.b64encode(payload[1:]).decode("ascii")
+                outbox.put_aud(encode_line(f"AV_AUD|{b64}"))
+                self.tx_sent_pkts += 1
+            self._push_drop_stats()
+        elif mtype == 0x04 and len(payload) >= 2:
+            cmd = payload[1]
+            target = payload[2:].decode("utf-8", errors="ignore").strip()
+            if cmd == 0:
+                outbox.put_clear("vid", encode_line("AV_VID|"))
+            elif cmd == 1:
+                outbox.put_clear("live", encode_line("LIVE_STOP"))
+            elif cmd == 2 and target:
+                outbox.put_clear("keyreq", encode_line(f"AV_KEYREQ|{target}|0"))
+            elif cmd == 3 and target:
+                outbox.put_clear("keyreq", encode_line(f"AV_KEYREQ|{target}|1"))
 
     def handle_media(self, payload: dict[str, Any]) -> None:
         if not self.connected:
@@ -547,10 +631,48 @@ class GroupChatClientApp:
                     self.ui.set_state(call_users=users)
                 elif raw.startswith("LIVE_SYNC|"):
                     self.ui.set_state(live=json.loads(raw[10:]))
+                elif raw.startswith("AV_VP8|"):
+                    parts = raw.split("|", 7)
+                    if len(parts) == 8 and self.ui.has_ws_client():
+                        try:
+                            self.ui.push_vp8_frame(
+                                parts[1],
+                                int(parts[2]),
+                                parts[3] == "1",
+                                int(parts[4]),
+                                int(parts[5]),
+                                int(parts[6]),
+                                base64.b64decode(parts[7]),
+                            )
+                        except Exception:
+                            pass
+                elif raw.startswith("AV_JPG|"):
+                    parts = raw.split("|", 5)
+                    if len(parts) == 6 and self.ui.has_ws_client():
+                        try:
+                            self.ui.push_jpeg_frame(
+                                parts[1],
+                                int(parts[2]),
+                                int(parts[3]),
+                                int(parts[4]),
+                                base64.b64decode(parts[5]),
+                            )
+                        except Exception:
+                            pass
+                elif raw.startswith("AV_KEYREQ|"):
+                    parts = raw.split("|", 2)
+                    if len(parts) == 3:
+                        self.ui.push_ws_control(3 if parts[2] == "1" else 2, parts[1])
                 elif raw.startswith("AV_AUD|"):
                     parts = raw.split("|", 2)
                     if len(parts) == 3:
-                        self.ui.emit_media("aud", sender=parts[1], data=parts[2])
+                        if self.ui.has_ws_client():
+                            try:
+                                self.ui.push_pcm_audio(parts[1], base64.b64decode(parts[2]))
+                            except Exception:
+                                self.ui.emit_media("aud", sender=parts[1], data=parts[2])
+                        else:
+                            self.ui.emit_media("aud", sender=parts[1], data=parts[2])
                 elif raw.startswith("AV_VIDS|"):
                     parts = raw.split("|", 7)
                     if len(parts) == 8:
@@ -586,10 +708,14 @@ class GroupChatClientApp:
                 elif raw.startswith("AV_VID|"):
                     parts = raw.split("|", 2)
                     if len(parts) == 3:
+                        if not parts[2]:
+                            self.ui.push_ws_control(0, parts[1])
                         self.ui.emit_media("vid", sender=parts[1], data=parts[2])
                 elif raw.startswith("AV_LIVE|"):
                     parts = raw.split("|", 2)
                     if len(parts) == 3:
+                        if not parts[2]:
+                            self.ui.push_ws_control(1, parts[1])
                         self.ui.emit_media("live", sender=parts[1], data=parts[2])
                 elif raw.startswith("[HỆ THỐNG]"):
                     self.ui.emit("sys", text=raw.removeprefix("[HỆ THỐNG]").strip())
