@@ -1,0 +1,4 @@
+Xin chào từ Bộ Lab Kết Hợp Buổi 2 & Buổi 3 (UTF-8 Tiếng Việt có dấu)!
+- Truyền tệp cần độ tin cậy 100% từng byte nên sử dụng giao thức TCP.
+- Gọi thoại và Video nhóm thời gian thực ưu tiên độ trễ thấp nên sử dụng giao thức UDP.
+Chúc các bạn thực hành tốt!

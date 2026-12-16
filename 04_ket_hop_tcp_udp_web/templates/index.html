@@ -1,0 +1,2041 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Bộ Lab Kết Hợp Buổi 2 & Buổi 3 · TCP / UDP & Socket Apps</title>
+  <style>
+    :root {
+      --bg: #0b0c10;
+      --surface-1: #13151b;
+      --surface-2: #1b1e26;
+      --surface-3: #262a35;
+      --dc-bg: #313338;
+      --dc-rail: #2b2d31;
+      --dc-dock: #232428;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --fg: #f4f5f8;
+      --fg-soft: #dbdee6;
+      --muted: #9ca3b0;
+      --dim: #6c7382;
+      --primary: #5865f2;
+      --primary-soft: #818cf8;
+      --primary-bg: rgba(88, 101, 242, 0.16);
+      --emerald: #10b981;
+      --emerald-bg: rgba(16, 185, 129, 0.15);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.15);
+      --danger: #f43f5e;
+      --danger-bg: rgba(244, 63, 94, 0.15);
+      --violet: #8b5cf6;
+      --radius-lg: 14px;
+      --radius-md: 10px;
+      --radius-sm: 7px;
+      --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+      --font-mono: "Cascadia Mono", "Consolas", monospace;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%; background: var(--bg); color: var(--fg);
+      font-family: var(--font-sans); font-size: 13.5px; line-height: 1.48;
+      overflow: hidden;
+    }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.26); }
+
+    .shell { display: flex; flex-direction: column; height: 100vh; width: 100%; }
+
+    /* TOP HEADER & NAVIGATION */
+    .top-header {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 8px 16px; background: #101218; border-bottom: 1px solid var(--border);
+      flex-shrink: 0; flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-logo {
+      width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center;
+      background: linear-gradient(135deg, #5865f2, #10b981); color: #fff; font-weight: 800;
+      box-shadow: 0 3px 12px rgba(88,101,242,0.32);
+    }
+    .brand-title { font-size: 14px; font-weight: 700; color: #fff; }
+    .brand-sub { font-size: 11px; color: var(--muted); font-family: var(--font-mono); }
+
+    .ip-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .ip-chip {
+      padding: 3px 9px; border-radius: 999px; font-family: var(--font-mono); font-size: 11.5px; font-weight: 600;
+      background: var(--surface-2); color: var(--fg-soft); border: 1px solid var(--border); cursor: pointer;
+    }
+    .ip-chip.primary { background: var(--emerald-bg); color: #34d399; border-color: rgba(16,185,129,0.35); }
+    .ip-chip:hover { filter: brightness(1.15); }
+
+    .nav-tabs {
+      display: flex; align-items: center; gap: 4px; padding: 6px 14px;
+      background: #14161d; border-bottom: 1px solid var(--border);
+      overflow-x: auto; flex-shrink: 0;
+    }
+    .nav-btn {
+      display: inline-flex; align-items: center; gap: 7px;
+      padding: 7px 12px; border-radius: 8px; border: 1px solid transparent;
+      background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 650;
+      font-family: var(--font-sans); cursor: pointer; white-space: nowrap; transition: all 130ms ease;
+    }
+    .nav-btn:hover { background: var(--surface-2); color: var(--fg); }
+    .nav-btn.active {
+      background: var(--primary-bg); color: #c7d2fe; border-color: rgba(88,101,242,0.45);
+    }
+    .nav-tag {
+      font-size: 10px; font-weight: 800; padding: 1px 5px; border-radius: 4px;
+      background: rgba(255,255,255,0.08); color: var(--fg-soft);
+    }
+    .nav-btn.active .nav-tag { background: var(--primary); color: #fff; }
+    .status-dot { width: 7px; height: 7px; border-radius: 50%; background: #23a55a; display: none; }
+    .status-dot.on { display: inline-block; box-shadow: 0 0 6px #23a55a; }
+
+    /* WORKSPACE PANES */
+    .workspace { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
+    .tab-pane { display: none; flex: 1; min-height: 0; overflow-y: auto; padding: 16px; }
+    .tab-pane.active { display: block; }
+    .tab-pane.no-pad.active { display: flex; padding: 0; overflow: hidden; }
+
+    /* COMMON UI COMPONENTS */
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 920px) { .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--surface-1); border: 1px solid var(--border);
+      border-radius: var(--radius-lg); padding: 15px;
+    }
+    .card-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      margin-bottom: 11px; flex-wrap: wrap;
+    }
+    .card-title { font-size: 15px; font-weight: 700; color: #fff; display: flex; align-items: center; gap: 8px; }
+    .step-badge {
+      width: 24px; height: 24px; border-radius: 50%; display: inline-grid; place-items: center;
+      background: var(--primary); color: #fff; font-size: 12px; font-weight: 800;
+    }
+    .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 9px; }
+    .label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .input, select, textarea {
+      width: 100%; background: var(--bg); color: var(--fg); border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm); padding: 7px 10px; font-size: 13px; font-family: var(--font-sans); outline: none;
+    }
+    .input.mono { font-family: var(--font-mono); }
+    .input:focus, select:focus, textarea:focus { border-color: var(--primary-soft); box-shadow: 0 0 0 2px rgba(88,101,242,0.22); }
+    textarea { min-height: 64px; resize: vertical; }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 7px 13px; border-radius: var(--radius-sm); border: 1px solid transparent;
+      font-size: 12.5px; font-weight: 650; font-family: var(--font-sans); cursor: pointer;
+      transition: all 130ms ease; white-space: nowrap;
+    }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.1); }
+    .btn-emerald { background: var(--emerald); color: #fff; }
+    .btn-emerald:hover:not(:disabled) { filter: brightness(1.1); }
+    .btn-amber { background: var(--amber-bg); color: #fbbf24; border-color: rgba(245,158,11,0.35); }
+    .btn-danger { background: var(--danger-bg); color: #fda4af; border-color: rgba(244,63,94,0.38); }
+    .btn-danger:hover:not(:disabled) { background: rgba(244,63,94,0.28); color: #fff; }
+    .btn-ghost { background: var(--surface-2); color: var(--fg-soft); border-color: var(--border); }
+    .btn-ghost:hover:not(:disabled) { background: var(--surface-3); }
+
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 650; background: var(--surface-2); color: var(--muted); border: 1px solid var(--border);
+    }
+    .pill.ok { background: var(--emerald-bg); color: #34d399; border-color: rgba(16,185,129,0.35); }
+    .pill.warn { background: var(--amber-bg); color: #fbbf24; border-color: rgba(245,158,11,0.35); }
+    .pill.err { background: var(--danger-bg); color: #fda4af; border-color: rgba(244,63,94,0.35); }
+    .pill.info { background: var(--primary-bg); color: #a5b4fc; border-color: rgba(88,101,242,0.35); }
+
+    .note {
+      padding: 9px 12px; border-radius: 8px; background: rgba(88,101,242,0.1);
+      border-left: 3px solid var(--primary); color: #c7d2fe; font-size: 12.5px; margin-top: 8px;
+    }
+    .note.warn { background: rgba(245,158,11,0.1); border-left-color: var(--amber); color: #fde68a; }
+    .note.ok { background: rgba(16,185,129,0.1); border-left-color: var(--emerald); color: #a7f3d0; }
+
+    .kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 9px; margin-top: 10px; }
+    .kpi { background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px; }
+    .kpi-lbl { font-size: 10.5px; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+    .kpi-val { font-size: 19px; font-weight: 800; font-family: var(--font-mono); color: #fff; margin-top: 2px; }
+
+    .mini-feed {
+      height: 190px; overflow-y: auto; background: #090a0e; border: 1px solid var(--border);
+      border-radius: 9px; padding: 10px; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px;
+    }
+    .feed-msg { padding: 6px 10px; border-radius: 8px; background: var(--surface-2); max-width: 88%; align-self: flex-start; }
+    .feed-msg.me { background: var(--primary); color: #fff; align-self: flex-end; }
+    .feed-sys { font-size: 11.5px; color: var(--muted); text-align: center; padding: 2px 6px; }
+
+    /* FILE DROPZONE */
+    .dropzone {
+      border: 2px dashed rgba(255,255,255,0.16); border-radius: 12px; padding: 20px;
+      text-align: center; background: rgba(255,255,255,0.02); cursor: pointer; transition: all 150ms ease;
+    }
+    .dropzone:hover, .dropzone.drag { border-color: var(--primary-soft); background: rgba(88,101,242,0.1); }
+    .prog-track { width: 100%; height: 9px; border-radius: 999px; background: #08090c; overflow: hidden; border: 1px solid var(--border); }
+    .prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #5865f2, #10b981); transition: width 120ms ease; }
+
+    /* DISCORD GROUP CHAT 3-COLUMN LAYOUT */
+    .dc-app { display: grid; grid-template-columns: 268px 1fr 228px; width: 100%; height: 100%; background: var(--dc-bg); }
+    .dc-app.no-members { grid-template-columns: 268px 1fr; }
+    .dc-rail { background: var(--dc-rail); border-right: 1px solid rgba(255,255,255,0.06); display: flex; flex-direction: column; min-height: 0; }
+    .dc-head {
+      height: 44px; padding: 0 12px; display: flex; align-items: center; justify-content: space-between;
+      border-bottom: 1px solid rgba(0,0,0,0.28); font-weight: 700; flex-shrink: 0;
+    }
+    .dc-setup-box { margin: 8px; padding: 9px; border-radius: 8px; background: var(--dc-dock); border: 1px solid rgba(255,255,255,0.06); display: flex; flex-direction: column; gap: 6px; }
+    .dc-scroll { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 2px; }
+    .dc-cat { font-size: 10.5px; font-weight: 800; text-transform: uppercase; color: #949ba4; padding: 8px 6px 3px; display: flex; justify-content: space-between; }
+    .dc-ch {
+      width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 7px;
+      padding: 6px 8px; border-radius: 6px; border: none; background: transparent; color: #949ba4;
+      font-size: 13px; font-weight: 550; cursor: pointer; text-align: left;
+    }
+    .dc-ch:hover { background: #35373c; color: #dbdee1; }
+    .dc-ch.active { background: #404249; color: #fff; font-weight: 650; }
+    .dc-voice-tree { padding: 2px 0 6px 14px; display: flex; flex-direction: column; gap: 2px; }
+    .dc-vm { display: flex; align-items: center; justify-content: space-between; padding: 3px 6px; border-radius: 5px; font-size: 12px; color: #dbdee1; }
+    .dc-av { width: 24px; height: 24px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 11px; font-weight: 700; color: #fff; flex-shrink: 0; }
+
+    .dc-dock { background: var(--dc-dock); border-top: 1px solid rgba(0,0,0,0.28); flex-shrink: 0; }
+    .dc-vbar { display: none; flex-direction: column; gap: 6px; padding: 8px 10px; border-bottom: 1px solid rgba(255,255,255,0.06); }
+    .dc-vbar.show { display: flex; }
+    .mic-meter { width: 100%; height: 4px; border-radius: 999px; background: #16171a; overflow: hidden; }
+    .mic-fill { height: 100%; width: 0%; background: #23a55a; transition: width 70ms linear; }
+    .dc-me-bar { display: flex; align-items: center; justify-content: space-between; padding: 7px 10px; }
+
+    .dc-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--dc-bg); }
+    .dc-topbar {
+      min-height: 44px; padding: 6px 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      border-bottom: 1px solid rgba(0,0,0,0.25); flex-wrap: wrap; flex-shrink: 0;
+    }
+    .udp-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 5px 14px; background: #25272d; border-bottom: 1px solid rgba(255,255,255,0.06); font-size: 11.5px; flex-shrink: 0;
+    }
+    .call-stage { display: none; flex-direction: column; gap: 8px; padding: 10px 14px; background: #08090b; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+    .call-stage.show { display: flex; }
+    .video-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 310px)); justify-content: center; gap: 10px; max-height: 270px; overflow-y: auto; }
+    .call-stage.expanded .video-grid { max-height: 430px; grid-template-columns: repeat(auto-fit, minmax(250px, 400px)); }
+    .video-grid.spotlight { display: flex; flex-direction: column; align-items: center; max-height: 450px; }
+    .video-tile {
+      position: relative; width: 100%; aspect-ratio: 16/9; border-radius: 9px; background: #18191c;
+      border: 1.5px solid rgba(255,255,255,0.1); overflow: hidden; display: grid; place-items: center; cursor: pointer;
+    }
+    .video-tile.focused { width: min(100%, 720px); max-height: 330px; border-color: var(--primary); }
+    .video-tile.speaking { border-color: #23a55a; box-shadow: 0 0 0 2px rgba(35,165,90,0.35); }
+    .video-tile img, .video-tile video { width: 100%; height: 100%; object-fit: contain; background: #050608; display: block; }
+    .video-lbl { position: absolute; left: 7px; bottom: 7px; padding: 2px 8px; border-radius: 5px; background: rgba(0,0,0,0.75); font-size: 11px; font-weight: 650; }
+    .live-badge { position: absolute; top: 7px; left: 7px; padding: 2px 6px; border-radius: 4px; background: #da373c; color: #fff; font-size: 10px; font-weight: 800; }
+
+    .game-drawer { display: none; flex-direction: column; gap: 9px; margin: 8px 14px 2px; padding: 11px 14px; background: #2b2d31; border: 1px solid rgba(88,101,242,0.45); border-radius: 10px; max-height: 360px; overflow-y: auto; flex-shrink: 0; }
+    .game-drawer.show { display: flex; }
+    .caro-board { display: grid; grid-template-columns: repeat(8, 31px); gap: 3px; justify-content: center; }
+    .caro-cell { width: 31px; height: 31px; border-radius: 6px; background: #1e1f22; border: 1px solid var(--border); color: #fff; font-weight: 800; cursor: pointer; }
+    .caro-cell.x { color: #818cf8; } .caro-cell.o { color: #34d399; } .caro-cell.win { background: rgba(16,185,129,0.28); border-color: #10b981; }
+
+    .dc-chat { flex: 1; overflow-y: auto; padding: 12px 16px; display: flex; flex-direction: column; gap: 6px; }
+    .dc-msg { display: flex; gap: 10px; padding: 4px 8px; border-radius: 6px; }
+    .dc-msg.dm { background: rgba(88,101,242,0.1); border-left: 2px solid var(--primary); }
+    .dc-composer { display: flex; align-items: center; gap: 7px; margin: 0 14px 12px; padding: 4px 10px; background: #383a40; border-radius: 8px; flex-shrink: 0; }
+    .dc-composer input { flex: 1; background: transparent; border: none; color: #fff; padding: 7px 0; font-size: 13.5px; outline: none; }
+    .dc-members { background: var(--dc-rail); border-left: 1px solid rgba(255,255,255,0.06); display: flex; flex-direction: column; min-height: 0; }
+    .dc-members.collapsed { display: none; }
+
+    /* PINNED MINI TRANSPORT LOG DRAWER */
+    .log-dock { background: #090b10; border-top: 1px solid var(--border-strong); flex-shrink: 0; }
+    .log-dock-head {
+      display: flex; align-items: center; justify-content: space-between; padding: 5px 14px;
+      background: #10131b; cursor: pointer; font-size: 11.5px; font-weight: 700; color: var(--muted);
+    }
+    .log-dock-body { height: 118px; overflow-y: auto; padding: 7px 14px; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45; }
+    .log-dock.collapsed .log-dock-body { display: none; }
+    .log-TEXT { color: #93c5fd; } .log-VOICE { color: #6ee7b7; } .log-CHAT11 { color: #c4b5fd; }
+    .log-FILE { color: #fcd34d; } .log-GROUP { color: #f9a8d4; } .log-UDP-AV { color: #38bdf8; }
+
+    .toast {
+      position: fixed; top: 60px; right: 18px; z-index: 100; padding: 8px 14px; border-radius: 9px;
+      background: #232733; color: #fff; border: 1px solid var(--border-strong); font-size: 12.5px; font-weight: 600;
+      opacity: 0; pointer-events: none; transform: translateY(-6px); transition: all 160ms ease;
+    }
+    .toast.show { opacity: 1; transform: none; }
+  </style>
+</head>
+<body>
+<div class="shell">
+  <!-- HEADER -->
+  <header class="top-header">
+    <div class="brand">
+      <div class="brand-logo">⇄</div>
+      <div>
+        <div class="brand-title">Lab Kết Hợp Buổi 2 & Buổi 3 — Tầng Giao Vận (TCP/UDP) & Ứng Dụng Socket</div>
+        <div class="brand-sub">Host: <span id="hdrHost">...</span> · Web UI: <span id="hdrWeb">127.0.0.1:8765</span></div>
+      </div>
+    </div>
+    <div class="ip-bar">
+      <span style="font-size:11px;font-weight:700;color:var(--muted);">IP LAN:</span>
+      <div id="hdrIps" style="display:flex;gap:5px;flex-wrap:wrap;"></div>
+      <button class="btn btn-ghost" style="padding:4px 9px;font-size:11.5px;" onclick="refreshSysInfo()">↻ Làm mới IP</button>
+      <button class="btn btn-emerald" style="padding:4px 10px;font-size:11.5px;" onclick="spawnNewWindow()" title="Mở thêm 1 cửa sổ độc lập để test nhiều máy/client ngay trên 1 laptop">➕ Mở cửa sổ Client mới</button>
+    </div>
+  </header>
+
+  <!-- TABS -->
+  <nav class="nav-tabs">
+    <button class="nav-btn active" data-tab="text" onclick="switchMainTab('text')">
+      <span class="nav-tag">B3 · Bài 1</span><span>Text TCP vs UDP & Port</span><span id="dot_text" class="status-dot"></span>
+    </button>
+    <button class="nav-btn" data-tab="voice" onclick="switchMainTab('voice')">
+      <span class="nav-tag">B3 · Bài 2</span><span>Gọi Thoại 2 Máy (UDP Loss / TCP)</span><span id="dot_voice" class="status-dot"></span>
+    </button>
+    <button class="nav-btn" data-tab="chat11" onclick="switchMainTab('chat11')">
+      <span class="nav-tag">B2 · Bài 1</span><span>Chat 1:1 TCP (/count, Endpoint)</span><span id="dot_chat11" class="status-dot"></span>
+    </button>
+    <button class="nav-btn" data-tab="file" onclick="switchMainTab('file')">
+      <span class="nav-tag">B2 · Bài 2</span><span>Truyền File TCP (KHỚP Byte)</span><span id="dot_file" class="status-dot"></span>
+    </button>
+    <button class="nav-btn" data-tab="group" onclick="switchMainTab('group')">
+      <span class="nav-tag">B2+B3 · Bài 3</span><span>Group Chat Discord (UDP Voice/Video)</span><span id="dot_group" class="status-dot"></span>
+    </button>
+    <button class="nav-btn" data-tab="logs" onclick="switchMainTab('logs')">
+      <span class="nav-tag">Báo cáo</span><span>Nhật Ký & Câu Hỏi Ôn Tập</span>
+    </button>
+  </nav>
+
+  <!-- WORKSPACE -->
+  <div class="workspace">
+    <!-- ==================== TAB 1: BUỔI 3 TEXT TCP vs UDP ==================== -->
+    <section id="pane_text" class="tab-pane active">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title"><span class="step-badge">1A</span>Máy nhận Text (Server)</div>
+            <span id="b3SrvPill" class="pill">Đang dừng</span>
+          </div>
+          <div class="grid-2">
+            <div class="field"><span class="label">Giao thức tầng Giao vận</span>
+              <select id="b3SrvProto"><option value="tcp">TCP (LISTEN → ACCEPT)</option><option value="udp">UDP (Datagram không kết nối)</option></select>
+            </div>
+            <div class="field"><span class="label">Port lắng nghe</span>
+              <input id="b3SrvPort" class="input mono" type="number" value="5001" min="1" max="65535" />
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            <button class="btn btn-emerald" onclick="b3StartTextServer()">▶ Khởi động máy nhận</button>
+            <button class="btn btn-danger" onclick="b3StopTextServer()">■ Dừng máy nhận</button>
+            <button class="btn btn-ghost" onclick="document.getElementById('b3SrvPort').value=5002">Đổi nhanh Port → 5002</button>
+          </div>
+          <div class="label" style="margin-bottom:5px;">Thông điệp đã nhận (<span id="b3RxCount">0</span>)</div>
+          <div id="b3RxFeed" class="mini-feed"><div class="feed-sys">Chưa có dữ liệu nhận.</div></div>
+          <div class="note">Quan sát Nhật ký bên dưới: <b>TCP</b> phải có <code>LISTEN → ACCEPT</code> trước khi trao đổi. <b>UDP</b> nhận thẳng từng <code>datagram</code>, không có <code>accept()</code>.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title"><span class="step-badge">1B</span>Máy gửi Text (Client)</div>
+            <span id="b3CliPill" class="pill">Chưa chuẩn bị</span>
+          </div>
+          <div class="grid-3">
+            <div class="field"><span class="label">Giao thức</span>
+              <select id="b3CliProto"><option value="tcp">TCP</option><option value="udp">UDP</option></select>
+            </div>
+            <div class="field"><span class="label">IP máy nhận</span>
+              <input id="b3CliHost" class="input mono" value="127.0.0.1" placeholder="VD: 192.168.1.20" />
+            </div>
+            <div class="field"><span class="label">Port đích</span>
+              <input id="b3CliPort" class="input mono" type="number" value="5001" min="1" max="65535" />
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <button class="btn btn-primary" onclick="b3ConnectClient()">🔌 Kết nối / Chuẩn bị gửi</button>
+            <button class="btn btn-ghost" onclick="b3DisconnectClient()">Đóng phía gửi</button>
+          </div>
+          <div style="font-size:12px;color:var(--muted);font-family:var(--font-mono);margin-bottom:8px;">
+            Endpoint: Local <b id="b3CliLocal" style="color:#a5b4fc;">—</b> → Remote <b id="b3CliPeer" style="color:#34d399;">—</b>
+          </div>
+          <div class="field">
+            <span class="label">Nội dung tin nhắn Application</span>
+            <textarea id="b3MsgInput">Xin chào! Đây là dữ liệu tầng Application kiểm tra TCP & UDP.</textarea>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-amber" onclick="b3SendText()">📨 Gửi tin nhắn (Không cần kết nối lại)</button>
+            <span style="font-size:12px;color:var(--muted);">Đã gửi: <b id="b3TxCount">0</b></span>
+          </div>
+          <div id="b3ReplyBox" class="note ok" style="margin-top:10px;">Phản hồi ACK ứng dụng sẽ hiển thị tại đây.</div>
+          <div class="note warn"><b>Thí nghiệm Port (Mục 4.3):</b> Đổi Port máy nhận sang <code>5002</code>, giữ máy gửi ở <code>5001</code> để quan sát lỗi/timeout, sau đó sửa máy gửi sang <code>5002</code>.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: BUỔI 3 VOICE UDP vs TCP ==================== -->
+    <section id="pane_voice" class="tab-pane">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title"><span class="step-badge">2</span>Bài 2 (Buổi 3) — Gọi Thoại Giữa 2 Laptop (So sánh UDP Loss/Jitter & TCP)</div>
+          <span id="vStatusPill" class="pill">idle</span>
+        </div>
+
+        <div class="grid-4">
+          <div class="field"><span class="label">Vai trò máy này</span>
+            <select id="vRole" onchange="vToggleRole()"><option value="host">Máy A — Host (Chờ gọi)</option><option value="join">Máy B — Join (Gọi tới A)</option></select>
+          </div>
+          <div class="field"><span class="label">Giao thức Transport</span>
+            <select id="vProto" onchange="vToggleProto()"><option value="udp">UDP (20ms Datagram + Seq)</option><option value="tcp">TCP (Byte-stream Connection)</option></select>
+          </div>
+          <div class="field"><span class="label">Port thoại</span>
+            <input id="vPort" class="input mono" type="number" value="5000" min="1" max="65535" />
+          </div>
+          <div class="field" id="vHostWrap"><span class="label">IP Máy A (Host)</span>
+            <input id="vHost" class="input mono" value="127.0.0.1" placeholder="Nhập IP LAN Máy A" />
+          </div>
+        </div>
+
+        <div class="grid-2" style="margin-top:4px;">
+          <div class="field"><span class="label">Thiết bị thu (Microphone - 16 kHz mono int16)</span>
+            <select id="vInDev"><option value="default">Mặc định hệ thống</option></select>
+          </div>
+          <div class="field"><span class="label">Thiết bị phát (Loa / Tai nghe - Khuyên dùng tai nghe)</span>
+            <select id="vOutDev"><option value="default">Mặc định hệ thống</option></select>
+          </div>
+        </div>
+
+        <div id="vUdpSimBox" class="grid-2" style="margin-top:6px;padding:10px 12px;border-radius:9px;background:var(--surface-2);border:1px solid var(--border);">
+          <div>
+            <div style="display:flex;justify-content:space-between;font-size:12.5px;font-weight:650;">
+              <span>Mô phỏng mất gói UDP (Packet Loss):</span>
+              <span style="color:#fbbf24;font-family:var(--font-mono);"><span id="vDropVal">0</span>%</span>
+            </div>
+            <input id="vDropSlider" type="range" min="0" max="30" step="5" value="0" style="width:100%;margin-top:6px;" oninput="vUpdateSimLive()" />
+            <div style="font-size:11.5px;color:var(--muted);">Thử lần lượt <b>0% → 10% → 20%</b> ngay trong lúc nói chuyện để nghe âm thanh hụt nhẹ nhưng không bị đứt cuộc gọi.</div>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;font-size:12.5px;font-weight:650;">
+              <span>Thử thách nâng cao — Mô phỏng Jitter (Độ trễ biến thiên):</span>
+              <span style="color:#38bdf8;font-family:var(--font-mono);">0–<span id="vJitterVal">0</span> ms</span>
+            </div>
+            <input id="vJitterSlider" type="range" min="0" max="180" step="20" value="0" style="width:100%;margin-top:6px;" oninput="vUpdateSimLive()" />
+            <div style="font-size:11.5px;color:var(--muted);">Giải quyết Thử thách 2 trong tài liệu: kéo lên 60–140 ms để cảm nhận vì sao thực tế cần <b>Jitter Buffer</b>.</div>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px;">
+          <button class="btn btn-ghost" onclick="vLoadDevices()">↻ Quét thiết bị</button>
+          <button class="btn btn-primary" onclick="vCheckAudio()">🎧 Kiểm tra Microphone / Loa</button>
+          <button class="btn btn-emerald" onclick="vStartCall()">📞 Bắt đầu cuộc gọi</button>
+          <button class="btn btn-danger" onclick="vStopCall()">⏹ Kết thúc cuộc gọi</button>
+          <span id="vAudioCheckMsg" style="font-size:12px;color:var(--muted);"></span>
+        </div>
+
+        <div id="vErrBox" class="note warn" style="display:none;"></div>
+
+        <div class="kpi-row">
+          <div class="kpi"><div class="kpi-lbl">Chunks đã gửi</div><div id="vkSent" class="kpi-val">0</div></div>
+          <div class="kpi"><div class="kpi-lbl">Chunks đã nhận</div><div id="vkRecv" class="kpi-val">0</div></div>
+          <div class="kpi"><div class="kpi-lbl">Bỏ mô phỏng (Loss)</div><div id="vkDrop" class="kpi-val" style="color:#fbbf24;">0</div></div>
+          <div class="kpi"><div class="kpi-lbl">Thiếu tự nhiên</div><div id="vkMiss" class="kpi-val" style="color:#fda4af;">0</div></div>
+          <div class="kpi"><div class="kpi-lbl">Đến muộn / Sai thứ tự</div><div id="vkLate" class="kpi-val">0</div></div>
+          <div class="kpi"><div class="kpi-lbl">UDP Sequence # (RX)</div><div id="vkSeq" class="kpi-val" style="color:#38bdf8;">0</div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: BUỔI 2 CHAT 1:1 TCP ==================== -->
+    <section id="pane_chat11" class="tab-pane">
+      <div class="grid-2">
+        <!-- SERVER 1:1 -->
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title"><span class="step-badge">S</span>Server Chat 1:1 TCP (Hỗ trợ /count, /help)</div>
+            <span id="c11SrvPill" class="pill">Chưa mở</span>
+          </div>
+          <div style="display:flex;gap:8px;align-items:flex-end;margin-bottom:8px;flex-wrap:wrap;">
+            <div class="field" style="margin:0;width:120px;"><span class="label">Port Server</span>
+              <input id="c11SrvPort" class="input mono" type="number" value="5000" />
+            </div>
+            <button class="btn btn-emerald" onclick="c11Action({action:'srv_start', port:+document.getElementById('c11SrvPort').value})">▶ Mở Server 1:1</button>
+            <button class="btn btn-danger" onclick="c11Action({action:'srv_stop'})">■ Dừng</button>
+            <button class="btn btn-ghost" onclick="c11Action({action:'srv_kick'})">Ngắt Client</button>
+          </div>
+          <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:12px;font-family:var(--font-mono);color:var(--muted);margin-bottom:8px;">
+            <span>Local: <b id="c11SrvLocal" style="color:#a5b4fc;">—</b> ↔ Remote: <b id="c11SrvRemote" style="color:#34d399;">—</b></span>
+            <span class="pill info">Bộ đếm tin dữ liệu (/count): <b id="c11DataCount">0</b></span>
+          </div>
+          <div id="c11SrvFeed" class="mini-feed" style="height:220px;"></div>
+          <div style="display:flex;gap:8px;margin-top:9px;">
+            <input id="c11SrvInput" class="input" placeholder="Gõ câu trả lời từ phía Server..." onkeydown="if(event.key==='Enter')c11SendSrv()" />
+            <button class="btn btn-primary" onclick="c11SendSrv()">Gửi</button>
+          </div>
+        </div>
+
+        <!-- CLIENT 1:1 -->
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title"><span class="step-badge">C</span>Client Chat 1:1 TCP (Kiểm tra Endpoint & Nâng cao A)</div>
+            <span id="c11CliPill" class="pill">Chưa kết nối</span>
+          </div>
+          <div style="display:flex;gap:8px;align-items:flex-end;margin-bottom:8px;flex-wrap:wrap;">
+            <div class="field" style="margin:0;flex:1;min-width:130px;"><span class="label">IPv4 Server</span>
+              <input id="c11CliHost" class="input mono" value="127.0.0.1" />
+            </div>
+            <div class="field" style="margin:0;width:96px;"><span class="label">Port đích</span>
+              <input id="c11CliPort" class="input mono" type="number" value="5000" />
+            </div>
+            <button class="btn btn-primary" onclick="c11Action({action:'cli_connect', host:document.getElementById('c11CliHost').value, port:+document.getElementById('c11CliPort').value})">🔌 Kết nối</button>
+            <button class="btn btn-ghost" onclick="document.getElementById('c11CliPort').value=5009" title="Checkpoint Base 4: Thử kết nối sai port 5009">Thử sai Port 5009</button>
+            <button class="btn btn-danger" onclick="c11Action({action:'cli_disconnect'})">/quit</button>
+          </div>
+          <div style="font-size:12px;font-family:var(--font-mono);color:var(--muted);margin-bottom:8px;">
+            Local Endpoint: <b id="c11CliLocal" style="color:#a5b4fc;">—</b> → Remote Endpoint: <b id="c11CliRemote" style="color:#34d399;">—</b>
+          </div>
+          <div id="c11CliFeed" class="mini-feed" style="height:220px;"></div>
+          <div style="display:flex;gap:6px;margin-top:9px;flex-wrap:wrap;">
+            <input id="c11CliInput" class="input" style="flex:1;" placeholder="Nhập tin tiếng Việt có dấu hoặc /count, /help, /quit..." onkeydown="if(event.key==='Enter')c11SendCli()" />
+            <button class="btn btn-emerald" onclick="c11SendCli()">Gửi</button>
+            <button class="btn btn-ghost" onclick="c11QuickCmd('/count')">/count</button>
+            <button class="btn btn-ghost" onclick="c11QuickCmd('/help')">/help</button>
+          </div>
+          <div id="c11ErrBox" class="note warn" style="display:none;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: BUỔI 2 FILE TRANSFER TCP ==================== -->
+    <section id="pane_file" class="tab-pane">
+      <div class="grid-2">
+        <!-- FILE SERVER -->
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title"><span class="step-badge">S</span>Server Nhận Tệp Qua TCP</div>
+            <span id="fSrvPill" class="pill">Đang dừng</span>
+          </div>
+          <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:10px;">
+            <div class="field" style="margin:0;width:120px;"><span class="label">Port nhận tệp</span>
+              <input id="fSrvPort" class="input mono" type="number" value="5003" />
+            </div>
+            <button class="btn btn-emerald" onclick="fileAction({action:'srv_start', port:+document.getElementById('fSrvPort').value})">▶ Mở Server Nhận Tệp</button>
+            <button class="btn btn-danger" onclick="fileAction({action:'srv_stop'})">■ Dừng</button>
+            <button class="btn btn-ghost" onclick="fileAction({action:'open_folder'})">📂 Mở thư mục lưu</button>
+          </div>
+
+          <label style="display:flex;align-items:center;gap:8px;padding:9px 11px;border-radius:8px;background:var(--surface-2);border:1px solid rgba(245,158,11,0.35);cursor:pointer;margin-bottom:10px;">
+            <input id="fWrongAckChk" type="checkbox" style="width:16px;height:16px;" onchange="fileAction({action:'set_wrong_ack', enabled:this.checked})" />
+            <span style="font-size:12.5px;color:#fde68a;"><b>Kiểm thử Nâng cao B:</b> Cố ý báo sai số byte ở lượt xác nhận kế tiếp (tệp thật trên ổ đĩa vẫn lưu nguyên vẹn).</span>
+          </label>
+
+          <div class="label" style="margin-bottom:6px;">Danh sách tệp đã nhận (<span id="fRxTotal">0</span> byte)</div>
+          <div id="fRxList" class="mini-feed" style="height:220px;"></div>
+        </div>
+
+        <!-- FILE CLIENT -->
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title"><span class="step-badge">C</span>Client Gửi Tệp & Đối Chiếu KHỚP / KHÔNG KHỚP</div>
+            <span id="fTxStatus" class="pill">Sẵn sàng</span>
+          </div>
+          <div class="grid-2">
+            <div class="field"><span class="label">IPv4 Server Nhận Tệp</span>
+              <input id="fCliHost" class="input mono" value="127.0.0.1" />
+            </div>
+            <div class="field"><span class="label">Port đích</span>
+              <input id="fCliPort" class="input mono" type="number" value="5003" />
+            </div>
+          </div>
+
+          <div id="fDropzone" class="dropzone" onclick="filePickDialog()">
+            <div style="font-size:22px;">📄 ➔ 📦</div>
+            <div style="font-weight:700;color:#fff;margin-top:4px;">Kéo & thả bất kỳ tệp nào vào đây để truyền ngay qua TCP</div>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px;">Hoặc bấm để mở hộp thoại chọn tệp trên máy tính</div>
+          </div>
+
+          <div style="display:flex;gap:7px;margin-top:9px;flex-wrap:wrap;">
+            <button class="btn btn-ghost" onclick="fileUseSample('ascii')">Chọn nhanh sample.txt (ASCII)</button>
+            <button class="btn btn-ghost" onclick="fileUseSample('utf8')">Chọn nhanh sample_tieng_viet.txt (UTF-8)</button>
+          </div>
+
+          <div style="display:flex;gap:8px;margin-top:8px;">
+            <input id="fPathInput" class="input mono" placeholder="Đường dẫn tệp cần gửi..." />
+            <button class="btn btn-primary" onclick="fileSendByPath()">🚀 Gửi Tệp</button>
+          </div>
+
+          <div style="margin-top:10px;">
+            <div class="prog-track"><div id="fProgFill" class="prog-fill"></div></div>
+          </div>
+          <div id="fResultCard" class="note" style="margin-top:10px;">Giao thức: <code>&lt;tên_tệp&gt;|&lt;số_byte&gt;\n</code> → luồng byte nhị phân → <code>OK|&lt;tên_tệp&gt;|&lt;số_byte&gt;</code>.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 5: GROUP CHAT DISCORD + UDP VOICE/VIDEO ==================== -->
+    <section id="pane_group" class="tab-pane no-pad">
+      <div id="dcApp" class="dc-app">
+        <!-- LEFT RAIL -->
+        <aside class="dc-rail">
+          <div class="dc-head">
+            <span>💬 Group Chat Room</span>
+            <span id="gModeBadge" class="pill">Chưa vào</span>
+          </div>
+
+          <!-- SERVER OR CLIENT QUICK LAUNCHER -->
+          <div class="dc-setup-box">
+            <div id="gIdleControls">
+              <div style="font-size:10.5px;font-weight:800;text-transform:uppercase;color:#949ba4;margin-bottom:5px;">Bắt đầu hoặc Tham gia Phòng</div>
+              <div style="display:grid;grid-template-columns:1fr 74px;gap:5px;margin-bottom:5px;">
+                <input id="gHostInput" class="input mono" style="padding:5px 7px;font-size:12px;" value="127.0.0.1" placeholder="IP Server" />
+                <input id="gPortInput" class="input mono" style="padding:5px 7px;font-size:12px;" type="number" value="5002" placeholder="Port" />
+              </div>
+              <input id="gNameInput" class="input" style="padding:5px 7px;font-size:12px;margin-bottom:6px;" placeholder="Tên thành viên (VD: Minh)..." maxlength="20" onkeydown="if(event.key==='Enter')gJoinClient()" />
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">
+                <button class="btn btn-emerald" style="padding:6px 8px;font-size:11.5px;" onclick="gStartServer()" title="Mở Server TCP+UDP trên máy này với vai trò Admin">🖥 Mở Server</button>
+                <button class="btn btn-primary" style="padding:6px 8px;font-size:11.5px;" onclick="gJoinClient()">🚪 Vào Phòng</button>
+              </div>
+            </div>
+
+            <div id="gActiveControls" style="display:none;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <span id="gActiveTitle" style="font-size:12px;font-weight:700;color:#4ade80;">Online</span>
+                <button class="btn btn-danger" style="padding:3px 9px;font-size:11px;" onclick="gLeaveOrStop()">Rời / Dừng</button>
+              </div>
+              <div id="gEndpointInfo" style="font-size:10.5px;color:#949ba4;font-family:var(--font-mono);margin-top:3px;word-break:break-all;"></div>
+            </div>
+          </div>
+
+          <div class="dc-scroll">
+            <div class="dc-cat"><span>Kênh Văn Bản</span></div>
+            <button id="gRoomBtn" class="dc-ch active" onclick="gSelectDm(null)">
+              <span># phòng-chung</span>
+            </button>
+
+            <div class="dc-cat"><span>Kênh Thoại & Livestream</span><span id="gVoiceCount">0</span></div>
+            <button id="gVoiceChanBtn" class="dc-ch" onclick="gJoinVoice('voice')">
+              <span>🔊 Phòng Voice / Video</span>
+              <span id="gVoiceHint" style="font-size:10.5px;color:#23a55a;font-weight:700;">Vào</span>
+            </button>
+            <div id="gVoiceTree" class="dc-voice-tree"></div>
+
+            <div class="dc-cat"><span>Nhắn Riêng (DM)</span></div>
+            <div id="gDmList" style="display:flex;flex-direction:column;gap:2px;"></div>
+          </div>
+
+          <div class="dc-dock">
+            <div id="gVoiceBar" class="dc-vbar">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <div>
+                  <div id="gVcTitle" style="font-size:12px;font-weight:700;color:#23a55a;">Voice Connected (UDP)</div>
+                  <div style="font-size:10.5px;color:#949ba4;font-family:var(--font-mono);"><span id="gCallDur">00:00</span> · Real-time AV</div>
+                </div>
+                <button class="btn btn-danger" style="padding:3px 8px;font-size:11px;" onclick="gLeaveCall()">Ngắt</button>
+              </div>
+              <div class="mic-meter"><div id="gMicFill" class="mic-fill"></div></div>
+              <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;">
+                <button id="gDockCam" class="btn btn-ghost" style="padding:4px;font-size:11px;" onclick="gToggleCam()">📷 Cam</button>
+                <button id="gDockLive" class="btn btn-ghost" style="padding:4px;font-size:11px;" onclick="gToggleLive()">🖥 Live</button>
+                <button class="btn btn-ghost" style="padding:4px;font-size:11px;" onclick="gToggleGame()">🎮 Game</button>
+              </div>
+            </div>
+
+            <div class="dc-me-bar">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                <div id="gMeAv" class="dc-av" style="width:30px;height:30px;background:#5865f2;">K</div>
+                <div style="min-width:0;">
+                  <div id="gMeName" style="font-size:12.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Khách</div>
+                  <div id="gMeSub" style="font-size:10.5px;color:#949ba4;">Chưa vào phòng</div>
+                </div>
+              </div>
+              <div style="display:flex;gap:4px;">
+                <button id="gMuteBtn" class="btn btn-ghost" style="padding:4px 7px;font-size:12px;" onclick="gToggleMic()" title="Bật/Tắt Mic">🎙</button>
+                <button id="gDeafBtn" class="btn btn-ghost" style="padding:4px 7px;font-size:12px;" onclick="gToggleDeafen()" title="Bật/Tắt Loa">🎧</button>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        <!-- CENTER STAGE & CHAT -->
+        <section class="dc-main">
+          <div class="dc-topbar">
+            <div style="display:flex;align-items:center;gap:7px;">
+              <span id="gChanIcon" style="color:#949ba4;font-weight:800;font-size:16px;">#</span>
+              <span id="gChanName" style="font-weight:700;font-size:14.5px;">phòng-chung</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button class="btn btn-ghost" style="padding:4px 9px;font-size:11.5px;" onclick="gQuickWho()" title="Nâng cao C: Tra cứu riêng danh sách người đang online">👥 /who</button>
+              <button class="btn btn-ghost" style="padding:4px 9px;font-size:11.5px;" onclick="gJoinVoice('voice')">🔊 Thoại</button>
+              <button class="btn btn-ghost" style="padding:4px 9px;font-size:11.5px;" onclick="gJoinVoice('video')">📹 Video</button>
+              <button id="gTopLiveBtn" class="btn btn-danger" style="padding:4px 9px;font-size:11.5px;" onclick="gToggleLive()">🔴 Go Live</button>
+              <button class="btn btn-amber" style="padding:4px 9px;font-size:11.5px;" onclick="gToggleGame()">🎮 Game</button>
+              <button class="btn btn-ghost" style="padding:4px 8px;font-size:11.5px;" onclick="gToggleMembers()">👥</button>
+            </div>
+          </div>
+
+          <!-- UDP vs TCP REAL-TIME TRANSPORT BAR -->
+          <div class="udp-bar">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span style="font-weight:700;color:#38bdf8;">Kênh Media Thoại/Video:</span>
+              <select id="gTransportSel" style="width:auto;padding:3px 8px;font-size:11.5px;background:#181a20;" onchange="gChangeTransport()">
+                <option value="udp">⚡ UDP Real-time Datagram (Khuyên dùng - Không nghẽn TCP)</option>
+                <option value="tcp">🐢 TCP Multiplexed (Chế độ cũ Buổi 2 - Để đối chiếu độ trễ)</option>
+              </select>
+              <span style="color:#949ba4;">Mô phỏng Loss UDP:</span>
+              <input id="gUdpLoss" type="range" min="0" max="30" step="5" value="0" style="width:75px;" oninput="gChangeTransport()" />
+              <b id="gUdpLossLbl" style="color:#fbbf24;font-family:var(--font-mono);">0%</b>
+            </div>
+            <div id="gUdpTelemetry" style="font-family:var(--font-mono);color:#9ca3b0;">
+              UDP: TX <b id="gmTx" style="color:#4ade80;">0</b> · RX <b id="gmRx" style="color:#38bdf8;">0</b> · Frames <b id="gmFr">0</b> · Miss <b id="gmMiss" style="color:#fda4af;">0</b>
+            </div>
+          </div>
+
+          <div id="gLiveBanner" style="display:none;align-items:center;justify-content:space-between;padding:6px 14px;background:rgba(218,55,60,0.18);border-bottom:1px solid rgba(218,55,60,0.4);font-size:12px;">
+            <span id="gLiveBannerTxt" style="color:#fecdd3;font-weight:650;">🔴 Có người đang Livestream!</span>
+            <div id="gLiveBannerBtns" style="display:flex;gap:6px;"></div>
+          </div>
+
+          <!-- CALL & VIDEO STAGE -->
+          <div id="gCallStage" class="call-stage">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <span style="font-size:12px;font-weight:700;color:#dbdee1;">🔊 Sân khấu Voice / Video / Livestream (Bấm vào ô để phóng to Spotlight)</span>
+              <div style="display:flex;gap:6px;">
+                <button id="gResetFocusBtn" class="btn btn-ghost" style="display:none;padding:3px 8px;font-size:11px;" onclick="gSetFocus(null)">Xem dạng Lưới</button>
+                <button class="btn btn-ghost" style="padding:3px 8px;font-size:11px;" onclick="document.getElementById('gCallStage').classList.toggle('expanded')">Mở rộng / Thu gọn</button>
+              </div>
+            </div>
+            <div id="gVideoGrid" class="video-grid"></div>
+          </div>
+
+          <!-- MINIGAME DRAWER -->
+          <div id="gGameDrawer" class="game-drawer">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+              <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                <button class="btn btn-ghost" id="gtab_caro" onclick="gSwitchGame('caro')">❌⭕ Caro 8×8</button>
+                <button class="btn btn-ghost" id="gtab_rps" onclick="gSwitchGame('rps')">✊✌️🖐 Oẳn Tù Tì</button>
+                <button class="btn btn-ghost" id="gtab_guess" onclick="gSwitchGame('guess')">🎯 Đoán Số</button>
+                <button class="btn btn-ghost" id="gtab_math" onclick="gSwitchGame('math')">⚡ Tính Nhanh</button>
+              </div>
+              <button class="btn btn-ghost" style="padding:3px 8px;font-size:11px;" onclick="gToggleGame(false)">Đóng</button>
+            </div>
+            <div id="gLbStrip" style="font-size:11.5px;color:#9ca3b0;padding:4px 8px;background:#1e1f22;border-radius:6px;">🏆 BXH: Chưa có điểm</div>
+
+            <div id="gpane_caro">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;gap:6px;">
+                <span id="gCaroInfo" style="font-size:12px;font-weight:650;">Chưa có bàn Caro.</span>
+                <div style="display:flex;gap:6px;">
+                  <button id="gCaroAccBtn" class="btn btn-emerald" style="display:none;padding:4px 9px;font-size:11.5px;" onclick="gAction({action:'game_caro_accept'})">Nhận kèo (O)</button>
+                  <button class="btn btn-primary" style="padding:4px 9px;font-size:11.5px;" onclick="gAction({action:'game_caro_open'})">Mở bàn Caro</button>
+                </div>
+              </div>
+              <div id="gCaroBoard" class="caro-board"></div>
+            </div>
+
+            <div id="gpane_rps" style="display:none;text-align:center;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                <span id="gRpsStatus" style="font-size:12.5px;font-weight:650;">Mở kèo Oẳn Tù Tì!</span>
+                <button class="btn btn-primary" style="padding:4px 9px;font-size:11.5px;" onclick="gAction({action:'game_rps_open'})">Mở kèo mới</button>
+              </div>
+              <div style="display:flex;justify-content:center;gap:10px;">
+                <button class="btn btn-ghost" onclick="gAction({action:'game_rps_pick',choice:'rock'})">✊ Búa</button>
+                <button class="btn btn-ghost" onclick="gAction({action:'game_rps_pick',choice:'scissors'})">✌️ Kéo</button>
+                <button class="btn btn-ghost" onclick="gAction({action:'game_rps_pick',choice:'paper'})">🖐 Bao</button>
+              </div>
+            </div>
+
+            <div id="gpane_guess" style="display:none;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                <span id="gGuessStatus" style="font-size:12.5px;color:#fde68a;"></span>
+                <button class="btn btn-primary" style="padding:4px 9px;font-size:11.5px;" onclick="gAction({action:'game_guess_start'})">Ván mới (1-100)</button>
+              </div>
+              <div style="display:flex;gap:6px;">
+                <input id="gGuessInp" class="input mono" type="number" placeholder="Nhập số 1..100" onkeydown="if(event.key==='Enter')gSubmitGuess()" />
+                <button class="btn btn-emerald" onclick="gSubmitGuess()">Đoán</button>
+              </div>
+            </div>
+
+            <div id="gpane_math" style="display:none;">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span id="gMathStatus" style="font-size:12px;color:#9ca3b0;"></span>
+                <button class="btn btn-primary" style="padding:4px 9px;font-size:11.5px;" onclick="gAction({action:'game_math_start'})">Câu mới</button>
+              </div>
+              <div id="gMathExpr" style="font-size:20px;font-weight:800;font-family:var(--font-mono);text-align:center;padding:5px 0;color:#c7d2fe;">—</div>
+              <div style="display:flex;gap:6px;">
+                <input id="gMathInp" class="input mono" type="number" placeholder="Đáp án..." onkeydown="if(event.key==='Enter')gSubmitMath()" />
+                <button class="btn btn-emerald" onclick="gSubmitMath()">Trả lời</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="gChatList" class="dc-chat"></div>
+
+          <div id="gDmStrip" style="display:none;align-items:center;justify-content:space-between;padding:5px 14px;background:rgba(88,101,242,0.18);font-size:12px;">
+            <span id="gDmLabel">Đang nhắn riêng</span>
+            <button class="btn btn-primary" style="padding:2px 8px;font-size:11px;" onclick="gSelectDm(null)">Về #phòng-chung</button>
+          </div>
+
+          <div class="dc-composer">
+            <input id="gMsgInput" placeholder="Nhắn tới #phòng-chung (gõ /who để xem người online, /help, /quit)..." onkeydown="if(event.key==='Enter')gSendChat()" />
+            <button id="gSysBtn" class="btn btn-ghost" style="display:none;padding:5px 9px;font-size:11.5px;" onclick="gSendSystem()">Thông báo</button>
+            <button class="btn btn-emerald" style="padding:5px 12px;" onclick="gSendChat()">Gửi</button>
+          </div>
+        </section>
+
+        <!-- RIGHT MEMBERS RAIL -->
+        <aside id="gMembersRail" class="dc-members">
+          <div class="dc-head"><span id="gMembersTitle" style="font-size:11.5px;text-transform:uppercase;color:#949ba4;">Thành viên — 0</span></div>
+          <div id="gMembersList" class="dc-scroll"></div>
+          <button id="gKickBtn" class="btn btn-danger" style="display:none;margin:8px;font-size:11.5px;" onclick="gKickSelected()" disabled>Kick người đang chọn</button>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 6: LOGS & QUESTIONS ==================== -->
+    <section id="pane_logs" class="tab-pane">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">📋 Nhật Ký Quan Sát Tầng Giao Vận & Ứng Dụng</div>
+            <div style="display:flex;gap:6px;">
+              <select id="logFilter" style="width:auto;padding:4px 8px;font-size:12px;" onchange="renderFullLogs()">
+                <option value="ALL">Tất cả phân hệ</option>
+                <option value="TEXT">TEXT (Buổi 3 Bài 1)</option>
+                <option value="VOICE">VOICE (Buổi 3 Bài 2)</option>
+                <option value="CHAT11">CHAT11 (Buổi 2 Bài 1)</option>
+                <option value="FILE">FILE (Buổi 2 Bài 2)</option>
+                <option value="GROUP">GROUP (Buổi 2 Bài 3)</option>
+                <option value="UDP-AV">UDP-AV (Media Thời Gian Thực)</option>
+              </select>
+              <button class="btn btn-ghost" style="padding:4px 10px;font-size:12px;" onclick="clearAllLogs()">Xóa log</button>
+            </div>
+          </div>
+          <div id="fullLogBox" class="mini-feed" style="height:410px;font-family:var(--font-mono);font-size:12px;"></div>
+        </div>
+
+        <div class="card" style="overflow-y:auto;max-height:475px;">
+          <div class="card-title" style="margin-bottom:10px;">🎓 Tóm Tắt Kiến Thức Lõi & Câu Hỏi Bắt Buộc (Buổi 2 + Buổi 3)</div>
+          <div class="note" style="margin-bottom:8px;">
+            <b>1. IP vs Port (Buổi 2 & Câu 1 Buổi 3):</b> IP định danh máy đích (Host) trên mạng; <b>Port</b> giúp tầng Giao vận phân kênh (demultiplex) dữ liệu tới đúng tiến trình/socket đang lắng nghe trên máy đó. Đổi 5001 → 5002 làm gói tin không tới được socket cũ.
+          </div>
+          <div class="note" style="margin-bottom:8px;">
+            <b>2. TCP CONNECT/ACCEPT vs UDP Datagram (Câu 2 & 3 Buổi 3):</b> TCP là giao thức hướng kết nối (three-way handshake tạo trạng thái trước khi truyền byte-stream). UDP là phi kết nối, gửi từng datagram độc lập; gói <code>HELLO / HELLO_ACK</code> trong bài Voice UDP và Group Chat UDP là quy ước ở <b>tầng Ứng dụng</b> để biết địa chỉ IP:Port của nhau.
+          </div>
+          <div class="note" style="margin-bottom:8px;">
+            <b>3. Vì sao Voice/Video Group Chat dùng UDP hết bị trễ so với TCP? (Câu 4 & 5 Buổi 3):</b> Khi truyền Voice/Video chung trên TCP, một khung hình lớn hoặc 1 gói rớt buộc TCP chặn toàn bộ gói âm thanh phía sau để chờ truyền lại (<i>Head-of-Line Blocking</i>). Với UDP, mất 10–20% gói chỉ gây hụt rất ngắn nhưng âm thanh/hình ảnh mới nhất luôn đi tiếp ngay lập tức.
+          </div>
+          <div class="note" style="margin-bottom:8px;">
+            <b>4. Truyền File PDF & Phân định dòng TCP (Buổi 2 & Câu 6, 7 Buổi 3):</b> Truyền file PDF bắt buộc chọn <b>TCP</b> vì sai/thiếu 1 byte sẽ làm hỏng tệp. Vì TCP là luồng byte không giữ ranh giới lần gọi <code>send()</code>, ứng dụng chat dùng ký tự <code>\n</code> hoặc header <code>tên_tệp|số_byte\n</code> để tách thông điệp. Không có giao thức nào tốt nhất cho mọi ứng dụng — cần chọn theo đánh đổi giữa <b>Độ tin cậy (TCP)</b> và <b>Độ trễ thời gian thực (UDP)</b>.
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- COLLAPSIBLE LIVE TRANSPORT LOG BAR -->
+  <footer id="logDock" class="log-dock">
+    <div class="log-dock-head" onclick="document.getElementById('logDock').classList.toggle('collapsed')">
+      <span>⚡ Nhật ký Socket trực tiếp (LISTEN · CONNECT · ACCEPT · UDP DATAGRAM · SEQ) — Bấm để Thu gọn / Mở rộng</span>
+      <span id="logCountBadge">0 dòng</span>
+    </div>
+    <div id="miniLogBox" class="log-dock-body"></div>
+  </footer>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+  // ==================== TIỆN ÍCH CHUNG ====================
+  const $ = (id) => document.getElementById(id);
+  function escHtml(s) {
+    return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  }
+  function showToast(msg) {
+    const t = $("toast");
+    t.textContent = msg;
+    t.classList.add("show");
+    clearTimeout(window._tt);
+    window._tt = setTimeout(() => t.classList.remove("show"), 2000);
+  }
+  function copyText(txt) {
+    if (navigator.clipboard) navigator.clipboard.writeText(txt).then(() => showToast("Đã copy: " + txt));
+  }
+  function avatarColor(name) {
+    const p = ["#5865f2","#0ea5e9","#10b981","#f59e0b","#ec4899","#8b5cf6","#14b8a6"];
+    let h = 0; const s = String(name || "A");
+    for (let i = 0; i < s.length; i++) h += s.charCodeAt(i);
+    return p[h % p.length];
+  }
+  async function apiJson(url, bodyObj = null) {
+    const opts = bodyObj !== null
+      ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bodyObj) }
+      : { method: "GET" };
+    const res = await fetch(url, opts);
+    const j = await res.json();
+    if (!res.ok || j.ok === false) throw new Error(j.error || "Thao tác thất bại");
+    return j;
+  }
+
+  let activeMainTab = "text";
+  function switchMainTab(tab) {
+    activeMainTab = tab;
+    document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+    document.querySelectorAll(".tab-pane").forEach(p => p.classList.toggle("active", p.id === "pane_" + tab));
+    history.replaceState(null, "", "#" + tab);
+  }
+
+  async function spawnNewWindow() {
+    try {
+      await apiJson("/api/spawn-window", { tab: activeMainTab });
+      showToast("Đang mở thêm cửa sổ Lab mới...");
+    } catch (e) { showToast(e.message); }
+  }
+
+  async function refreshSysInfo() {
+    try {
+      const info = await apiJson("/api/info");
+      applySysInfo(info);
+      showToast("Đã làm mới danh sách IPv4");
+    } catch (e) {}
+  }
+
+  function applySysInfo(info) {
+    if (!info) return;
+    $("hdrHost").textContent = info.hostname || "";
+    $("hdrWeb").textContent = (info.web || "").replace("http://", "");
+    const ips = info.ipv4s || [info.local_ip || "127.0.0.1"];
+    $("hdrIps").innerHTML = ips.map((ip, i) =>
+      `<button class="ip-chip${i === 0 && ip !== '127.0.0.1' ? ' primary' : ''}" onclick="copyText('${escHtml(ip)}')" title="Bấm để copy">${escHtml(ip)}</button>`
+    ).join("");
+  }
+
+  // ==================== NHẬT KÝ TRANSPORT ====================
+  let allLogs = [];
+  function pushLogItem(item) {
+    allLogs.push(item);
+    if (allLogs.length > 400) allLogs = allLogs.slice(-400);
+    $("logCountBadge").textContent = allLogs.length + " dòng";
+    const lineHtml = `<div class="log-${escHtml(item.area)}">[${escHtml(item.time)}] [${escHtml(item.area)}] ${escHtml(item.message)}</div>`;
+    const mini = $("miniLogBox");
+    mini.insertAdjacentHTML("beforeend", lineHtml);
+    mini.scrollTop = mini.scrollHeight;
+
+    const flt = $("logFilter").value;
+    if (flt === "ALL" || flt === item.area) {
+      const full = $("fullLogBox");
+      full.insertAdjacentHTML("beforeend", lineHtml);
+      full.scrollTop = full.scrollHeight;
+    }
+  }
+  function renderFullLogs() {
+    const flt = $("logFilter").value;
+    const box = $("fullLogBox");
+    box.innerHTML = allLogs
+      .filter(x => flt === "ALL" || x.area === flt)
+      .map(x => `<div class="log-${escHtml(x.area)}">[${escHtml(x.time)}] [${escHtml(x.area)}] ${escHtml(x.message)}</div>`)
+      .join("");
+    box.scrollTop = box.scrollHeight;
+  }
+  async function clearAllLogs() {
+    await apiJson("/api/logs/clear", {});
+  }
+
+  // ==================== TAB 1: BUỔI 3 TEXT ====================
+  async function b3StartTextServer() {
+    try { await apiJson("/api/text/server/start", { proto: $("b3SrvProto").value, port: +$("b3SrvPort").value }); }
+    catch (e) { showToast(e.message); }
+  }
+  async function b3StopTextServer() { await apiJson("/api/text/server/stop", {}); }
+  async function b3ConnectClient() {
+    try { await apiJson("/api/text/client/connect", { proto: $("b3CliProto").value, host: $("b3CliHost").value, port: +$("b3CliPort").value }); }
+    catch (e) { showToast(e.message); }
+  }
+  async function b3DisconnectClient() { await apiJson("/api/text/client/disconnect", {}); }
+  async function b3SendText() {
+    try {
+      const res = await apiJson("/api/text/client/send", { message: $("b3MsgInput").value });
+      $("b3ReplyBox").textContent = "Phản hồi nhận được: " + (res.reply || "(trống)");
+    } catch (e) { showToast(e.message); }
+  }
+  function applyB3TextState(st) {
+    if (!st) return;
+    $("dot_text").classList.toggle("on", !!st.server_running || !!st.client_ready);
+    const sp = $("b3SrvPill");
+    sp.textContent = st.server_running ? `Đang chạy ${st.server_proto.toUpperCase()} :${st.server_port}` : "Đang dừng";
+    sp.className = "pill " + (st.server_running ? "ok" : "");
+    $("b3RxCount").textContent = st.server_rx_count || 0;
+
+    const cp = $("b3CliPill");
+    cp.textContent = st.client_ready ? `Sẵn sàng (${st.client_proto.toUpperCase()})` : "Chưa chuẩn bị";
+    cp.className = "pill " + (st.client_ready ? "info" : "");
+    $("b3CliLocal").textContent = st.client_local || "—";
+    $("b3CliPeer").textContent = st.client_peer || "—";
+    $("b3TxCount").textContent = st.client_tx_count || 0;
+    if (st.last_reply) $("b3ReplyBox").textContent = "Phản hồi: " + st.last_reply;
+  }
+
+  // ==================== TAB 2: BUỔI 3 VOICE ====================
+  function vToggleRole() { $("vHostWrap").style.opacity = $("vRole").value === "join" ? "1" : "0.45"; }
+  function vToggleProto() { $("vUdpSimBox").style.display = $("vProto").value === "udp" ? "grid" : "none"; }
+  async function vLoadDevices() {
+    $("vAudioCheckMsg").textContent = "Đang dò thiết bị âm thanh...";
+    try {
+      const j = await apiJson("/api/audio/devices");
+      const ins = (j.devices || []).filter(d => d.inputs > 0);
+      const outs = (j.devices || []).filter(d => d.outputs > 0);
+      $("vInDev").innerHTML = '<option value="default">Mặc định hệ thống</option>' + ins.map(d => `<option value="${d.id}">${d.id} — ${escHtml(d.name)}</option>`).join("");
+      $("vOutDev").innerHTML = '<option value="default">Mặc định hệ thống</option>' + outs.map(d => `<option value="${d.id}">${d.id} — ${escHtml(d.name)}</option>`).join("");
+      $("vAudioCheckMsg").textContent = `Phát hiện ${ins.length} Mic, ${outs.length} Loa/Tai nghe.`;
+    } catch (e) { $("vAudioCheckMsg").textContent = "Lỗi: " + e.message; }
+  }
+  async function vCheckAudio() {
+    $("vAudioCheckMsg").textContent = "Đang mở thử 16 kHz mono...";
+    try {
+      const j = await apiJson("/api/audio/check", { input_device: $("vInDev").value, output_device: $("vOutDev").value });
+      $("vAudioCheckMsg").textContent = "✓ " + j.message;
+      showToast(j.message);
+    } catch (e) { $("vAudioCheckMsg").textContent = "✗ " + e.message; }
+  }
+  function vUpdateSimLive() {
+    const d = +$("vDropSlider").value;
+    const j = +$("vJitterSlider").value;
+    $("vDropVal").textContent = d;
+    $("vJitterVal").textContent = j;
+    apiJson("/api/voice/sim", { drop_rate: d, jitter_ms: j }).catch(() => {});
+  }
+  async function vStartCall() {
+    $("vErrBox").style.display = "none";
+    try {
+      await apiJson("/api/voice/start", {
+        role: $("vRole").value,
+        proto: $("vProto").value,
+        host: $("vHost").value,
+        port: +$("vPort").value,
+        drop_rate: +$("vDropSlider").value,
+        jitter_ms: +$("vJitterSlider").value,
+        input_device: $("vInDev").value,
+        output_device: $("vOutDev").value,
+      });
+    } catch (e) {
+      $("vErrBox").textContent = e.message;
+      $("vErrBox").style.display = "block";
+    }
+  }
+  async function vStopCall() { await apiJson("/api/voice/stop", {}).catch(() => {}); }
+  function applyB3VoiceState(st) {
+    if (!st) return;
+    const active = st.status === "calling" || st.status === "starting";
+    $("dot_voice").classList.toggle("on", active);
+    const pill = $("vStatusPill");
+    pill.textContent = `${st.status}${st.proto ? ' · ' + st.proto.toUpperCase() : ''}${st.peer_str && st.peer_str !== '—' ? ' (' + st.peer_str + ')' : ''}`;
+    pill.className = "pill " + (st.status === "calling" ? "ok" : (st.status === "starting" ? "warn" : (st.status === "error" ? "err" : "")));
+    const c = st.counters || {};
+    $("vkSent").textContent = c.sent || 0;
+    $("vkRecv").textContent = c.recv || 0;
+    $("vkDrop").textContent = c.simdrop || 0;
+    $("vkMiss").textContent = c.missing || 0;
+    $("vkLate").textContent = c.late || 0;
+    $("vkSeq").textContent = c.last_rx_seq || c.last_tx_seq || 0;
+    if (st.last_error) {
+      $("vErrBox").textContent = st.last_error;
+      $("vErrBox").style.display = "block";
+    } else if (st.status !== "error") {
+      $("vErrBox").style.display = "none";
+    }
+  }
+
+  // ==================== TAB 3: BUỔI 2 CHAT 1:1 ====================
+  async function c11Action(payload) {
+    try { await apiJson("/api/chat11/action", payload); }
+    catch (e) { showToast(e.message); }
+  }
+  function c11SendSrv() {
+    const inp = $("c11SrvInput"); const txt = inp.value.trim();
+    if (!txt) return; inp.value = "";
+    c11Action({ action: "srv_send", text: txt });
+  }
+  function c11SendCli() {
+    const inp = $("c11CliInput"); const txt = inp.value.trim();
+    if (!txt) return; inp.value = "";
+    c11Action({ action: "cli_send", text: txt });
+  }
+  function c11QuickCmd(cmd) { c11Action({ action: "cli_send", text: cmd }); }
+  function appendFeed(boxId, kind, sender, text, isMe) {
+    const box = $(boxId);
+    if (kind === "sys") {
+      box.insertAdjacentHTML("beforeend", `<div class="feed-sys">${escHtml(text)}</div>`);
+    } else {
+      box.insertAdjacentHTML("beforeend", `<div class="feed-msg${isMe ? ' me' : ''}"><b>${escHtml(sender)}:</b> ${escHtml(text)}</div>`);
+    }
+    box.scrollTop = box.scrollHeight;
+  }
+  function applyChat11State(st) {
+    if (!st) return;
+    $("dot_chat11").classList.toggle("on", !!st.srv_listening || !!st.cli_connected);
+    const sp = $("c11SrvPill");
+    sp.textContent = st.srv_has_peer ? "Đang chat với Client" : (st.srv_listening ? `Đang LISTEN :${st.srv_port}` : "Chưa mở");
+    sp.className = "pill " + (st.srv_has_peer ? "ok" : (st.srv_listening ? "warn" : ""));
+    $("c11SrvLocal").textContent = st.srv_local_ep || "—";
+    $("c11SrvRemote").textContent = st.srv_remote_ep || "—";
+    $("c11DataCount").textContent = st.srv_data_count ?? 0;
+
+    const cp = $("c11CliPill");
+    cp.textContent = st.cli_connected ? "Đã kết nối" : "Chưa kết nối";
+    cp.className = "pill " + (st.cli_connected ? "ok" : "");
+    $("c11CliLocal").textContent = st.cli_local_ep || "—";
+    $("c11CliRemote").textContent = st.cli_remote_ep || "—";
+
+    const eb = $("c11ErrBox");
+    if (st.error) { eb.textContent = st.error; eb.style.display = "block"; }
+    else eb.style.display = "none";
+  }
+
+  // ==================== TAB 4: BUỔI 2 FILE TRANSFER ====================
+  let fileSamples = { ascii: "", utf8: "" };
+  async function fileAction(payload) {
+    try { return await apiJson("/api/file/action", payload); }
+    catch (e) { showToast(e.message); return null; }
+  }
+  function fileUseSample(kind) {
+    $("fPathInput").value = kind === "utf8" ? fileSamples.utf8 : fileSamples.ascii;
+  }
+  async function filePickDialog() {
+    const res = await fileAction({ action: "pick_file" });
+    if (res && res.path) $("fPathInput").value = res.path;
+  }
+  function fileSendByPath() {
+    const p = $("fPathInput").value.trim();
+    if (!p) { showToast("Hãy chọn hoặc nhập đường dẫn tệp cần gửi."); return; }
+    fileAction({ action: "send_path", host: $("fCliHost").value, port: +$("fCliPort").value, path: p });
+  }
+  const dz = $("fDropzone");
+  dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("drag"); });
+  dz.addEventListener("dragleave", () => dz.classList.remove("drag"));
+  dz.addEventListener("drop", async e => {
+    e.preventDefault(); dz.classList.remove("drag");
+    const f = e.dataTransfer.files && e.dataTransfer.files[0];
+    if (!f) return;
+    try {
+      const buf = await f.arrayBuffer();
+      const res = await fetch("/api/file/upload-drop", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-File-Name": encodeURIComponent(f.name),
+          "X-Target-Host": $("fCliHost").value.trim() || "127.0.0.1",
+          "X-Target-Port": String(+$("fCliPort").value || 5003),
+        },
+        body: buf,
+      });
+      const j = await res.json();
+      if (!j.ok) showToast(j.error || "Lỗi gửi tệp");
+    } catch (err) { showToast(err.message); }
+  });
+
+  function applyFileState(st) {
+    if (!st) return;
+    fileSamples.ascii = st.sample_ascii || "";
+    fileSamples.utf8 = st.sample_utf8 || "";
+    if (!$("fPathInput").value && fileSamples.utf8) $("fPathInput").value = fileSamples.utf8;
+
+    $("dot_file").classList.toggle("on", !!st.srv_listening || !!st.sending);
+    const sp = $("fSrvPill");
+    sp.textContent = st.srv_listening ? `LISTEN :${st.srv_port}` : "Đang dừng";
+    sp.className = "pill " + (st.srv_listening ? "ok" : "");
+    $("fWrongAckChk").checked = !!st.simulate_wrong_ack_once;
+    $("fRxTotal").textContent = (st.total_rx_bytes || 0).toLocaleString();
+
+    const list = st.received_files || [];
+    $("fRxList").innerHTML = list.length
+      ? list.slice().reverse().map(f =>
+          `<div class="feed-msg" style="max-width:100%;width:100%;">
+            <b>${escHtml(f.name)}</b> · ${f.bytes.toLocaleString()} byte · <span style="color:var(--muted);">${escHtml(f.time)} từ ${escHtml(f.peer)}</span>
+            ${f.tampered ? '<span class="pill warn" style="margin-left:6px;">Đã giả lập báo sai ACK</span>' : ''}
+          </div>`
+        ).join("")
+      : '<div class="feed-sys">Chưa có tệp nào được gửi tới Server.</div>';
+
+    $("fProgFill").style.width = (st.tx_pct || 0) + "%";
+    $("fTxStatus").textContent = st.tx_status || "Sẵn sàng";
+
+    if (st.last_result) {
+      const r = st.last_result;
+      const box = $("fResultCard");
+      if (!r.ok) {
+        box.className = "note warn";
+        box.innerHTML = `<b>Lỗi truyền tệp:</b> ${escHtml(r.error)}`;
+      } else {
+        box.className = "note " + (r.matched ? "ok" : "warn");
+        box.innerHTML = `<b>Kết quả đối chiếu (Nâng cao B): <span style="font-size:14px;">${escHtml(r.verdict)}</span></b><br>
+          Tệp gửi: <code>${escHtml(r.client_file)}</code> (${r.file_size.toLocaleString()} byte) · Phản hồi Server: <code>${escHtml(r.raw_response)}</code> (${r.reported_bytes.toLocaleString()} byte).`;
+      }
+    }
+  }
+
+  // ==================== TAB 5: LOW-LATENCY BINARY AV ENGINE + GROUP CHAT ====================
+  function postBinaryMedia(kind, bodyBytes = null) {
+    return fetch(`/api/group/media-bin?kind=${encodeURIComponent(kind)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: bodyBytes || new Uint8Array(0),
+    });
+  }
+
+  class FastAVEngine {
+    constructor(onUiChange, onLiveState) {
+      this.onUiChange = onUiChange;
+      this.onLiveState = onLiveState;
+      this.active = false;
+      this.canHear = false;
+      this.micMuted = false;
+      this.deafened = false;
+      this.camOff = true;
+      this.livestreaming = false;
+
+      this.localStream = null;
+      this.screenStream = null;
+      this.captureCtx = null;
+      this.processor = null;
+      this.playCtx = null;
+      this.nextPlayTime = {};
+      this.scheduledNodes = {};
+
+      this.audInFlight = 0;
+      this.vidBusy = false;
+      this.liveBusy = false;
+      this.videoTimer = null;
+      this.liveTimer = null;
+      this.callTimer = null;
+      this.startedAt = 0;
+      this.hiddenVid = null;
+      this.capCanvas = null;
+      this.liveVid = null;
+      this.liveCanvas = null;
+    }
+
+    async start(wantVideo) {
+      const keepLive = this.livestreaming;
+      const savedScreen = this.screenStream;
+      this.screenStream = null;
+      this.stop(true);
+      this.screenStream = savedScreen;
+      this.livestreaming = keepLive && !!savedScreen;
+
+      this.active = true;
+      this.canHear = true;
+      this.micMuted = false;
+      this.camOff = !wantVideo;
+      this.startedAt = Date.now();
+
+      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        try {
+          this.localStream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            video: wantVideo ? { width: { ideal: 480 }, height: { ideal: 360 }, frameRate: { ideal: 15 } } : false,
+          });
+        } catch (err) {
+          if (wantVideo) {
+            try {
+              this.localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+              this.camOff = true;
+              showToast("Không mở được Webcam — chuyển sang Thoại");
+            } catch (err2) {
+              this.micMuted = true; this.camOff = true;
+              showToast("Không truy cập được Mic/Cam — ở chế độ Nghe/Xem");
+            }
+          } else {
+            this.micMuted = true;
+            showToast("Không mở được Mic — ở chế độ Nghe");
+          }
+        }
+      }
+
+      if (this.localStream && this.localStream.getAudioTracks().length > 0) {
+        this._setupAudioCapture(this.localStream);
+      }
+      this._setupVideoLoop();
+      if (this.livestreaming) this._ensureLiveLoop();
+      this.callTimer = setInterval(() => {
+        const el = $("gCallDur");
+        if (!el || !this.active) return;
+        const sec = Math.floor((Date.now() - this.startedAt) / 1000);
+        el.textContent = `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
+      }, 1000);
+      this.onUiChange();
+    }
+
+    _setupAudioCapture(stream) {
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        this.captureCtx = new AC({ sampleRate: 16000, latencyHint: "interactive" });
+        const src = this.captureCtx.createMediaStreamSource(stream);
+        // 1024 mẫu @ 16kHz = 64 ms (Python tách tiếp thành 2 gói UDP 32 ms = 1024 byte dưới MTU)
+        this.processor = this.captureCtx.createScriptProcessor(1024, 1, 1);
+        const silent = this.captureCtx.createGain();
+        silent.gain.value = 0;
+
+        this.processor.onaudioprocess = (ev) => {
+          if (!this.active) return;
+          const input = ev.inputBuffer.getChannelData(0);
+          let sum = 0;
+          for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
+          const rms = Math.min(100, Math.round(Math.sqrt(sum / input.length) * 380));
+          const muted = this.micMuted || this.deafened;
+          const meter = $("gMicFill");
+          if (meter) meter.style.width = (muted ? 0 : rms) + "%";
+          if (muted || this.audInFlight >= 2) return;
+
+          const pcm = new Int16Array(input.length);
+          for (let i = 0; i < input.length; i++) {
+            const s = Math.max(-1, Math.min(1, input[i]));
+            pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+          }
+          this.audInFlight++;
+          postBinaryMedia("aud", pcm.buffer)
+            .catch(() => {})
+            .finally(() => { this.audInFlight = Math.max(0, this.audInFlight - 1); });
+        };
+
+        src.connect(this.processor);
+        this.processor.connect(silent);
+        silent.connect(this.captureCtx.destination);
+      } catch (e) {}
+    }
+
+    _setupVideoLoop() {
+      if (!this.hiddenVid) {
+        this.hiddenVid = document.createElement("video");
+        this.hiddenVid.muted = true; this.hiddenVid.playsInline = true; this.hiddenVid.autoplay = true;
+      }
+      if (!this.capCanvas) {
+        this.capCanvas = document.createElement("canvas");
+      }
+      this.syncLocalPreviews();
+      if (this.videoTimer) clearInterval(this.videoTimer);
+      this.videoTimer = setInterval(() => {
+        // Chống nghẽn: nếu frame trước chưa nén/gửi xong thì bỏ qua ngay, không xếp hàng!
+        if (!this.active || this.camOff || this.vidBusy) return;
+        if (!this.hiddenVid.srcObject || this.hiddenVid.readyState < 2) return;
+        const vw = this.hiddenVid.videoWidth || 384;
+        const vh = this.hiddenVid.videoHeight || 288;
+        const outW = Math.min(384, vw);
+        const outH = Math.max(120, Math.round((outW * vh) / vw));
+        if (this.capCanvas.width !== outW || this.capCanvas.height !== outH) {
+          this.capCanvas.width = outW; this.capCanvas.height = outH;
+        }
+        this.capCanvas.getContext("2d").drawImage(this.hiddenVid, 0, 0, outW, outH);
+        this.vidBusy = true;
+        this.capCanvas.toBlob((blob) => {
+          if (!blob || !this.active || this.camOff) { this.vidBusy = false; return; }
+          postBinaryMedia("vid", blob)
+            .catch(() => {})
+            .finally(() => { this.vidBusy = false; });
+        }, "image/jpeg", 0.56);
+      }, 82);
+    }
+
+    _ensureLiveLoop() {
+      if (!this.liveVid) {
+        this.liveVid = document.createElement("video");
+        this.liveVid.muted = true; this.liveVid.playsInline = true; this.liveVid.autoplay = true;
+      }
+      if (!this.liveCanvas) this.liveCanvas = document.createElement("canvas");
+      this.syncLocalPreviews();
+      if (this.liveTimer) clearInterval(this.liveTimer);
+      this.liveTimer = setInterval(() => {
+        if (!this.livestreaming || this.liveBusy) return;
+        if (!this.liveVid.srcObject || this.liveVid.readyState < 2) return;
+        const vw = this.liveVid.videoWidth || 768;
+        const vh = this.liveVid.videoHeight || 432;
+        const outW = Math.min(768, vw);
+        const outH = Math.max(140, Math.round((outW * vh) / vw));
+        if (this.liveCanvas.width !== outW || this.liveCanvas.height !== outH) {
+          this.liveCanvas.width = outW; this.liveCanvas.height = outH;
+        }
+        this.liveCanvas.getContext("2d").drawImage(this.liveVid, 0, 0, outW, outH);
+        this.liveBusy = true;
+        this.liveCanvas.toBlob((blob) => {
+          if (!blob || !this.livestreaming) { this.liveBusy = false; return; }
+          postBinaryMedia("live", blob)
+            .catch(() => {})
+            .finally(() => { this.liveBusy = false; });
+        }, "image/jpeg", 0.60);
+      }, 95);
+    }
+
+    syncLocalPreviews() {
+      if (this.hiddenVid) {
+        if (this.localStream && !this.camOff) {
+          if (this.hiddenVid.srcObject !== this.localStream) {
+            this.hiddenVid.srcObject = this.localStream;
+            this.hiddenVid.play().catch(() => {});
+          }
+        } else this.hiddenVid.srcObject = null;
+      }
+      const selfVid = $("localPreviewVid");
+      const selfAv = $("av_self");
+      if (selfVid) {
+        if (this.localStream && !this.camOff) {
+          if (selfVid.srcObject !== this.localStream) selfVid.srcObject = this.localStream;
+          selfVid.style.display = "block"; selfVid.style.transform = "scaleX(-1)";
+          if (selfAv) selfAv.style.display = "none";
+          selfVid.play().catch(() => {});
+        } else {
+          selfVid.srcObject = null; selfVid.style.display = "none";
+          if (selfAv) selfAv.style.display = "grid";
+        }
+      }
+      if (this.liveVid) {
+        if (this.screenStream && this.livestreaming) {
+          if (this.liveVid.srcObject !== this.screenStream) {
+            this.liveVid.srcObject = this.screenStream;
+            this.liveVid.play().catch(() => {});
+          }
+        } else this.liveVid.srcObject = null;
+      }
+      const liveSelf = $("localLivePreviewVid");
+      if (liveSelf) {
+        if (this.screenStream && this.livestreaming) {
+          if (liveSelf.srcObject !== this.screenStream) liveSelf.srcObject = this.screenStream;
+          liveSelf.style.display = "block";
+          liveSelf.play().catch(() => {});
+        } else { liveSelf.srcObject = null; liveSelf.style.display = "none"; }
+      }
+    }
+
+    toggleMic() {
+      this.micMuted = !this.micMuted;
+      if (!this.micMuted && this.deafened) this.deafened = false;
+      if (this.localStream) this.localStream.getAudioTracks().forEach(t => { t.enabled = !this.micMuted; });
+      this.onUiChange();
+    }
+
+    toggleDeafen() {
+      this.deafened = !this.deafened;
+      this.onUiChange();
+    }
+
+    async toggleCam() {
+      if (this.camOff) {
+        if (!this.localStream || this.localStream.getVideoTracks().length === 0) {
+          try {
+            const vs = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 480 }, height: { ideal: 360 }, frameRate: { ideal: 15 } } });
+            if (!this.localStream) this.localStream = vs;
+            else vs.getVideoTracks().forEach(t => this.localStream.addTrack(t));
+          } catch (e) { showToast("Không bật được Webcam."); return; }
+        }
+        this.camOff = false;
+        this.localStream.getVideoTracks().forEach(t => { t.enabled = true; });
+        this.syncLocalPreviews();
+      } else {
+        this.camOff = true;
+        if (this.localStream) this.localStream.getVideoTracks().forEach(t => { t.enabled = false; });
+        this.syncLocalPreviews();
+        postBinaryMedia("vid_off").catch(() => {});
+      }
+      this.onUiChange();
+    }
+
+    async toggleLivestream() {
+      if (!this.livestreaming) {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+          showToast("Trình duyệt không hỗ trợ chia sẻ màn hình."); return false;
+        }
+        try {
+          this.screenStream = await navigator.mediaDevices.getDisplayMedia({
+            video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 12 } },
+            audio: false,
+          });
+          this.livestreaming = true;
+          this.screenStream.getVideoTracks()[0].onended = () => { if (this.livestreaming) this.stopLivestream(); };
+          this._ensureLiveLoop();
+          this.onLiveState(true);
+          this.onUiChange();
+          return true;
+        } catch (e) { return false; }
+      } else {
+        this.stopLivestream();
+        return false;
+      }
+    }
+
+    stopLivestream() {
+      const was = this.livestreaming;
+      this.livestreaming = false;
+      if (this.liveTimer) { clearInterval(this.liveTimer); this.liveTimer = null; }
+      if (this.screenStream) { this.screenStream.getTracks().forEach(t => t.stop()); this.screenStream = null; }
+      this.syncLocalPreviews();
+      if (was) {
+        postBinaryMedia("live_stop").catch(() => {});
+        this.onLiveState(false);
+      }
+      this.onUiChange();
+    }
+
+    playIncomingAudio(sender, b64) {
+      if ((!this.active && !this.canHear) || this.deafened || !b64) return;
+      try {
+        if (!this.playCtx) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          this.playCtx = new AC({ sampleRate: 16000, latencyHint: "interactive" });
+        }
+        if (this.playCtx.state === "suspended") this.playCtx.resume().catch(() => {});
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const pcm = new Int16Array(bytes.buffer);
+        const floats = new Float32Array(pcm.length);
+        for (let i = 0; i < pcm.length; i++) floats[i] = pcm[i] / 32768.0;
+
+        const buf = this.playCtx.createBuffer(1, floats.length, 16000);
+        buf.copyToChannel(floats, 0);
+        const src = this.playCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(this.playCtx.destination);
+
+        const now = this.playCtx.currentTime;
+        let t = this.nextPlayTime[sender] || (now + 0.025);
+        // Jitter buffer chặt (tối đa 140 ms); nếu quá ngưỡng sẽ hủy các node cũ để không chồng tiếng
+        if (t < now) {
+          t = now + 0.02;
+        } else if (t > now + 0.14) {
+          const oldList = this.scheduledNodes[sender] || [];
+          for (const oldNode of oldList) { try { oldNode.stop(); } catch (e) {} }
+          this.scheduledNodes[sender] = [];
+          t = now + 0.025;
+        }
+
+        const list = (this.scheduledNodes[sender] = this.scheduledNodes[sender] || []);
+        list.push(src);
+        src.onended = () => {
+          const idx = list.indexOf(src);
+          if (idx !== -1) list.splice(idx, 1);
+        };
+        src.start(t);
+        this.nextPlayTime[sender] = t + buf.duration;
+
+        const tile = $("tile_" + sender);
+        if (tile) {
+          tile.classList.add("speaking");
+          clearTimeout(tile._st);
+          tile._st = setTimeout(() => tile.classList.remove("speaking"), 220);
+        }
+      } catch (e) {}
+    }
+
+    stop(keepLive = false) {
+      this.active = false;
+      this.camOff = true;
+      if (this.videoTimer) { clearInterval(this.videoTimer); this.videoTimer = null; }
+      if (this.callTimer) { clearInterval(this.callTimer); this.callTimer = null; }
+      if (this.processor) { try { this.processor.disconnect(); } catch (e) {} this.processor = null; }
+      if (this.captureCtx) { this.captureCtx.close().catch(() => {}); this.captureCtx = null; }
+      if (this.localStream) { this.localStream.getTracks().forEach(t => t.stop()); this.localStream = null; }
+      if (!keepLive) this.stopLivestream();
+      if (!keepLive && !this.canHear && this.playCtx) {
+        this.playCtx.close().catch(() => {}); this.playCtx = null;
+        this.nextPlayTime = {}; this.scheduledNodes = {};
+      }
+      this.onUiChange();
+    }
+  }
+
+  let gState = {};
+  let gDmTarget = null;
+  let gFocusKey = null;
+  let gStageSig = "";
+  const gWatching = new Set();
+  const gUnwatched = new Set();
+  const gVidCache = {};
+  const gLiveCache = {};
+
+  const av = new FastAVEngine(
+    () => { gUpdateButtons(); gRenderStage(); gRenderVoiceTree(); },
+    (isLive) => {
+      gAction({ action: isLive ? "live_start" : "live_stop" });
+      gFocusKey = isLive ? ("live_" + gMyName()) : null;
+      gRenderStage();
+    }
+  );
+
+  function gMyName() { return gState.is_server ? "Admin" : (gState.username || "Khách"); }
+  async function gAction(payload) {
+    try { return await apiJson("/api/group/action", payload); }
+    catch (e) { showToast(e.message); return { ok: false }; }
+  }
+  async function gStartServer() { await gAction({ action: "start_server", port: +$("gPortInput").value || 5002 }); }
+  async function gJoinClient() {
+    await gAction({
+      action: "join_client",
+      host: $("gHostInput").value.trim() || "127.0.0.1",
+      port: +$("gPortInput").value || 5002,
+      username: $("gNameInput").value.trim(),
+    });
+  }
+  async function gLeaveOrStop() {
+    if (av.active || av.livestreaming) av.stop();
+    gWatching.clear();
+    await gAction({ action: "leave_or_stop" });
+  }
+  function gChangeTransport() {
+    const tr = $("gTransportSel").value;
+    const loss = +$("gUdpLoss").value;
+    $("gUdpLossLbl").textContent = loss + "%";
+    if (gState.active) gAction({ action: "set_transport", transport: tr, drop_sim: loss });
+  }
+  function gSyncFlags() {
+    if (!av.active || !gState.active) return;
+    gAction({ action: "voice_state", muted: av.micMuted || av.deafened, cam: !av.camOff });
+  }
+  async function gJoinVoice(mode) {
+    if (!gState.active) { showToast("Hãy Mở Server hoặc Vào Phòng trước!"); return; }
+    await av.start(mode === "video");
+    await gAction({ action: "call_join", mode });
+    gSyncFlags();
+    gUpdateButtons(); gRenderStage(); gRenderVoiceTree();
+  }
+  async function gLeaveCall() {
+    const had = av.active || av.livestreaming;
+    av.stop(); av.canHear = false;
+    for (const s of Array.from(gWatching)) await gAction({ action: "live_unwatch", streamer: s });
+    gWatching.clear(); gFocusKey = null;
+    if (had && gState.active) await gAction({ action: "call_leave" });
+    gUpdateButtons(); gRenderStage(); gRenderVoiceTree();
+  }
+  function gToggleMic() {
+    if (!av.active) { gJoinVoice("voice"); return; }
+    av.toggleMic(); gSyncFlags();
+  }
+  function gToggleDeafen() { av.toggleDeafen(); gSyncFlags(); }
+  async function gToggleCam() {
+    if (!av.active) { await gJoinVoice("video"); return; }
+    await av.toggleCam(); gSyncFlags();
+  }
+  async function gToggleLive() {
+    if (!gState.active) { showToast("Hãy Mở Server hoặc Vào Phòng trước!"); return; }
+    if (!av.active && !av.livestreaming) await gJoinVoice("voice");
+    await av.toggleLivestream();
+    gRenderStage(); gRenderVoiceTree();
+  }
+  async function gWatchStream(streamer) {
+    gUnwatched.delete(streamer); gWatching.add(streamer); av.canHear = true;
+    gFocusKey = "live_" + streamer;
+    await gAction({ action: "live_watch", streamer });
+    gUpdateButtons(); gRenderStage(); gRenderVoiceTree();
+  }
+  async function gUnwatchStream(streamer) {
+    gWatching.delete(streamer); gUnwatched.add(streamer); delete gLiveCache[streamer];
+    if (!av.active && gWatching.size === 0 && !av.livestreaming) av.canHear = false;
+    if (gFocusKey === "live_" + streamer) gFocusKey = null;
+    await gAction({ action: "live_unwatch", streamer });
+    gUpdateButtons(); gRenderStage(); gRenderVoiceTree();
+  }
+  function gSetFocus(k) { gFocusKey = (gFocusKey === k) ? null : k; gRenderStage(); }
+
+  function gSelectDm(target) {
+    if (!gState.active) return;
+    if (!gState.is_server && target === gState.username) return;
+    gDmTarget = target;
+    $("gChanIcon").textContent = target ? "@" : "#";
+    $("gChanName").textContent = target || "phòng-chung";
+    $("gDmStrip").style.display = target ? "flex" : "none";
+    if (target) $("gDmLabel").textContent = "Đang nhắn riêng tới @" + target;
+    $("gMsgInput").placeholder = target ? `Nhắn riêng tới @${target}...` : "Nhắn tới #phòng-chung (gõ /who, /help, /quit)...";
+    $("gKickBtn").disabled = !target;
+    gRenderMembers();
+  }
+  function gSendChat() {
+    if (!gState.active) { showToast("Hãy Mở Server hoặc Vào Phòng trước!"); return; }
+    const inp = $("gMsgInput"); const txt = inp.value.trim();
+    if (!txt) return; inp.value = "";
+    gAction({ action: "send_chat", text: txt, target: gDmTarget });
+  }
+  function gQuickWho() {
+    if (!gState.active) { showToast("Hãy Mở Server hoặc Vào Phòng trước!"); return; }
+    gAction({ action: "send_chat", text: "/who", target: null });
+  }
+  function gSendSystem() {
+    const inp = $("gMsgInput"); const txt = inp.value.trim();
+    if (!txt) return; inp.value = "";
+    gAction({ action: "send_system", text: txt });
+  }
+  function gKickSelected() { if (gDmTarget) gAction({ action: "kick", target: gDmTarget }); }
+  function gToggleMembers() {
+    const rail = $("gMembersRail");
+    const hide = rail.classList.toggle("collapsed");
+    $("dcApp").className = hide ? "dc-app no-members" : "dc-app";
+  }
+
+  function gUpdateButtons() {
+    const anyStage = av.active || av.livestreaming || gWatching.size > 0;
+    $("gVoiceBar").classList.toggle("show", anyStage);
+    $("gCallStage").classList.toggle("show", anyStage);
+    const trLabel = (gState.media_transport || "udp").toUpperCase();
+    $("gVcTitle").textContent = av.livestreaming ? `Đang Live (${trLabel})` : `Voice Connected (${trLabel})`;
+    $("gMuteBtn").className = "btn " + ((av.micMuted || av.deafened) ? "btn-danger" : "btn-ghost");
+    $("gDeafBtn").className = "btn " + (av.deafened ? "btn-danger" : "btn-ghost");
+    $("gDockCam").className = "btn " + (av.camOff ? "btn-ghost" : "btn-primary");
+    $("gDockLive").className = "btn " + (av.livestreaming ? "btn-danger" : "btn-ghost");
+    $("gTopLiveBtn").textContent = av.livestreaming ? "⏹ Dừng Live" : "🔴 Go Live";
+    $("gVoiceHint").textContent = av.active ? "Đang thoại" : "Vào";
+
+    const me = gMyName();
+    const streamers = ((gState.live || {}).streamers || []).filter(s => s !== me && !gWatching.has(s) && !(av.active && !gUnwatched.has(s)));
+    const banner = $("gLiveBanner");
+    if (streamers.length > 0 && gState.active) {
+      banner.style.display = "flex";
+      $("gLiveBannerTxt").textContent = `🔴 ${streamers.join(", ")} đang Livestream màn hình!`;
+      $("gLiveBannerBtns").innerHTML = streamers.map(s => `<button class="btn btn-primary" style="padding:2px 8px;font-size:11px;" onclick="gWatchStream('${escHtml(s)}')">Xem ${escHtml(s)}</button>`).join("");
+    } else banner.style.display = "none";
+  }
+
+  function gRenderVoiceTree() {
+    const callUsers = gState.call_users || [];
+    const liveInfo = gState.live || {};
+    const streamers = new Set(liveInfo.streamers || []);
+    const flags = liveInfo.flags || {};
+    const me = gMyName();
+    const names = new Set(callUsers.map(u => u.name));
+    for (const s of streamers) names.add(s);
+    if (av.active || av.livestreaming) names.add(me);
+    $("gVoiceCount").textContent = names.size;
+
+    const tree = $("gVoiceTree");
+    tree.innerHTML = "";
+    for (const n of names) {
+      const isSelf = n === me;
+      const f = flags[n] || {};
+      const muted = isSelf ? (av.micMuted || av.deafened) : !!f.muted;
+      const cam = isSelf ? !av.camOff : !!f.cam;
+      const live = isSelf ? av.livestreaming : streamers.has(n);
+      const row = document.createElement("div");
+      row.className = "dc-vm";
+      row.innerHTML = `
+        <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+          <span class="dc-av" style="width:20px;height:20px;font-size:10px;background:${avatarColor(n)}">${escHtml(n.slice(0,1).toUpperCase())}</span>
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(n)}</span>
+        </div>
+        <div style="display:flex;gap:4px;align-items:center;">
+          ${muted ? '<span>🔇</span>' : ''}${cam ? '<span>📷</span>' : ''}
+          ${live ? (isSelf ? '<span class="pill err" style="padding:0 5px;font-size:9.5px;">LIVE</span>' : `<button class="btn btn-danger" style="padding:1px 6px;font-size:9.5px;" onclick="gWatchStream('${escHtml(n)}')">LIVE</button>`) : ''}
+        </div>`;
+      tree.appendChild(row);
+    }
+  }
+
+  function gRenderMembers() {
+    const rawList = gState.members || [];
+    const me = gMyName();
+    $("gMembersTitle").textContent = `Thành viên — ${rawList.length + (gState.is_server ? 1 : 0)}`;
+    const box = $("gMembersList");
+    const dmBox = $("gDmList");
+    box.innerHTML = ""; dmBox.innerHTML = "";
+
+    const items = gState.is_server ? [{ name: "Admin", addr: "Chủ phòng" }, ...rawList] : rawList;
+    for (const it of items) {
+      const name = typeof it === "string" ? it : it.name;
+      const addr = typeof it === "string" ? "" : (it.addr || "");
+      const isSelf = name === me;
+      const sel = gDmTarget === name;
+      const el = document.createElement("button");
+      el.className = "dc-ch" + (sel ? " active" : "");
+      el.innerHTML = `
+        <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+          <span class="dc-av" style="background:${avatarColor(name)}">${escHtml(name.slice(0,1).toUpperCase())}</span>
+          <div style="min-width:0;">
+            <div style="color:#f2f3f5;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;">${escHtml(name)}${isSelf ? ' (Bạn)' : ''}</div>
+            ${addr ? `<div style="font-size:10px;color:#949ba4;font-family:var(--font-mono);">${escHtml(addr)}</div>` : ''}
+          </div>
+        </div>`;
+      if (!isSelf) el.onclick = () => gSelectDm(name);
+      box.appendChild(el);
+
+      if (!isSelf) {
+        const dm = document.createElement("button");
+        dm.className = "dc-ch" + (sel ? " active" : "");
+        dm.textContent = "@ " + name;
+        dm.onclick = () => gSelectDm(name);
+        dmBox.appendChild(dm);
+      }
+    }
+  }
+
+  function gRenderStage() {
+    const anyStage = av.active || av.livestreaming || gWatching.size > 0;
+    $("gCallStage").classList.toggle("show", anyStage);
+    if (!anyStage) { gStageSig = ""; return; }
+
+    const me = gMyName();
+    const liveInfo = gState.live || {};
+    const streamers = new Set(liveInfo.streamers || []);
+    if (av.livestreaming) streamers.add(me);
+    const flags = liveInfo.flags || {};
+    const tiles = [];
+
+    for (const s of streamers) {
+      const isSelf = s === me;
+      if (isSelf || gWatching.has(s) || (av.active && !gUnwatched.has(s))) {
+        tiles.push({ key: "live_" + s, kind: "live", name: s, isSelf });
+      }
+    }
+    if (av.active) {
+      const pSet = new Set((gState.call_users || []).map(u => u.name));
+      pSet.add(me);
+      for (const n of pSet) {
+        const f = flags[n] || {};
+        tiles.push({ key: "cam_" + n, kind: "cam", name: n, isSelf: n === me, muted: n === me ? (av.micMuted || av.deafened) : !!f.muted });
+      }
+    }
+
+    if (gFocusKey && !tiles.some(t => t.key === gFocusKey)) gFocusKey = null;
+    $("gResetFocusBtn").style.display = gFocusKey ? "inline-flex" : "none";
+
+    const sig = tiles.map(t => `${t.key}:${t.muted ? 1 : 0}`).join("|") + "::" + (gFocusKey || "");
+    if (sig === gStageSig) { av.syncLocalPreviews(); return; }
+    gStageSig = sig;
+
+    const grid = $("gVideoGrid");
+    grid.innerHTML = "";
+    grid.className = gFocusKey ? "video-grid spotlight" : "video-grid";
+
+    const makeTile = (t, focused) => {
+      const d = document.createElement("div");
+      d.className = "video-tile" + (focused ? " focused" : "");
+      d.id = t.kind === "cam" ? ("tile_" + t.name) : ("tile_live_" + t.name);
+      if (t.kind === "live") {
+        if (t.isSelf) {
+          d.innerHTML = `<span class="live-badge">LIVE</span><video id="localLivePreviewVid" muted autoplay playsinline></video><div class="video-lbl">🖥 ${escHtml(t.name)} (Bạn đang Live)</div>`;
+        } else {
+          const c = gLiveCache[t.name] || "";
+          d.innerHTML = `<span class="live-badge">LIVE</span>
+            <button class="btn btn-danger" style="position:absolute;bottom:6px;right:6px;z-index:3;padding:2px 7px;font-size:10.5px;" onclick="event.stopPropagation();gUnwatchStream('${escHtml(t.name)}')">Ngừng xem</button>
+            <div id="live_wait_${escHtml(t.name)}" style="font-size:12px;color:#9ca3b0;${c ? 'display:none;' : ''}">Đang nhận luồng UDP Live của ${escHtml(t.name)}...</div>
+            <img id="live_img_${escHtml(t.name)}" src="${c ? 'data:image/jpeg;base64,' + c : ''}" style="display:${c ? 'block' : 'none'};" />
+            <div class="video-lbl">🖥 ${escHtml(t.name)}</div>`;
+        }
+      } else {
+        if (t.isSelf) {
+          const show = !av.camOff;
+          d.innerHTML = `<div id="av_self" class="dc-av" style="width:52px;height:52px;font-size:18px;background:${avatarColor(t.name)};${show ? 'display:none;' : ''}">${escHtml(t.name.slice(0,1).toUpperCase())}</div>
+            <video id="localPreviewVid" muted autoplay playsinline style="display:${show ? 'block' : 'none'};"></video>
+            <div class="video-lbl">${escHtml(t.name)} (Bạn)${t.muted ? ' 🔇' : ''}</div>`;
+        } else {
+          const c = gVidCache[t.name] || "";
+          d.innerHTML = `<div id="av_${escHtml(t.name)}" class="dc-av" style="width:52px;height:52px;font-size:18px;background:${avatarColor(t.name)};${c ? 'display:none;' : ''}">${escHtml(t.name.slice(0,1).toUpperCase())}</div>
+            <img id="vid_${escHtml(t.name)}" src="${c ? 'data:image/jpeg;base64,' + c : ''}" style="display:${c ? 'block' : 'none'};" />
+            <div class="video-lbl">${escHtml(t.name)}${t.muted ? ' 🔇' : ''}</div>`;
+        }
+      }
+      d.onclick = () => gSetFocus(t.key);
+      return d;
+    };
+
+    if (gFocusKey) {
+      const main = tiles.find(t => t.key === gFocusKey);
+      if (main) grid.appendChild(makeTile(main, true));
+      const rest = tiles.filter(t => t.key !== gFocusKey);
+      if (rest.length) {
+        const strip = document.createElement("div");
+        strip.style.cssText = "display:flex;gap:8px;overflow-x:auto;width:100%;justify-content:center;";
+        rest.forEach(t => { const el = makeTile(t, false); el.style.width = "168px"; strip.appendChild(el); });
+        grid.appendChild(strip);
+      }
+    } else {
+      tiles.forEach(t => grid.appendChild(makeTile(t, false)));
+    }
+    av.syncLocalPreviews();
+  }
+
+  function gToggleGame(force) {
+    const d = $("gGameDrawer");
+    const show = typeof force === "boolean" ? force : !d.classList.contains("show");
+    d.classList.toggle("show", show);
+  }
+  function gSwitchGame(tab) {
+    ["caro", "rps", "guess", "math"].forEach(k => {
+      $("gpane_" + k).style.display = k === tab ? "block" : "none";
+      $("gtab_" + k).className = "btn " + (k === tab ? "btn-primary" : "btn-ghost");
+    });
+  }
+  function gSubmitGuess() { const i = $("gGuessInp"); gAction({ action: "game_guess_try", num: i.value }); i.value = ""; }
+  function gSubmitMath() { const i = $("gMathInp"); gAction({ action: "game_math_ans", ans: i.value }); i.value = ""; }
+
+  function gRenderGame(g) {
+    if (!g) return;
+    const me = gMyName();
+    const sc = Object.entries(g.scores || {});
+    $("gLbStrip").innerHTML = sc.length
+      ? "🏆 BXH: " + sc.map(([n, s]) => `<span class="pill ok" style="margin-right:5px;">${escHtml(n)}: ${s}đ</span>`).join("")
+      : "🏆 BXH: Chưa có điểm — thắng minigame để cộng +10đ!";
+
+    const c = g.caro || {};
+    $("gCaroAccBtn").style.display = (c.stage === "waiting" && c.x_player !== me) ? "inline-flex" : "none";
+    $("gCaroInfo").textContent = c.stage === "waiting" ? `${c.x_player} (X) đang chờ đối thủ O...`
+      : (c.stage === "playing" ? `${c.x_player} (X) vs ${c.o_player} (O) · Lượt ${c.turn}`
+      : (c.stage === "done" ? (c.winner === "DRAW" ? "Hòa!" : `Người thắng: ${c.winner === "X" ? c.x_player : c.o_player}!`) : "Chưa có bàn Caro."));
+
+    const myMark = c.x_player === me ? "X" : (c.o_player === me ? "O" : "");
+    const canMove = c.stage === "playing" && !c.winner && myMark === c.turn;
+    const winSet = new Set((c.win_cells || []).map(([r, col]) => `${r},${col}`));
+    const boardEl = $("gCaroBoard");
+    boardEl.innerHTML = "";
+    (c.board || []).forEach((row, r) => row.forEach((val, col) => {
+      const b = document.createElement("button");
+      b.className = "caro-cell" + (val ? " " + val.toLowerCase() : "") + (winSet.has(`${r},${col}`) ? " win" : "");
+      b.textContent = val || "";
+      b.disabled = !!val || !canMove;
+      b.onclick = () => gAction({ action: "game_caro_move", r, c: col });
+      boardEl.appendChild(b);
+    }));
+
+    if (g.rps) $("gRpsStatus").textContent = g.rps.status || "";
+    if (g.guess) $("gGuessStatus").textContent = g.guess.status || "";
+    if (g.math) { $("gMathExpr").textContent = g.math.expr || "—"; $("gMathStatus").textContent = g.math.status || ""; }
+  }
+
+  function applyGroupState(st) {
+    if (!st) return;
+    gState = st;
+    $("dot_group").classList.toggle("on", !!st.active);
+    $("gIdleControls").style.display = st.active ? "none" : "block";
+    $("gActiveControls").style.display = st.active ? "block" : "none";
+    $("gSysBtn").style.display = st.is_server ? "inline-flex" : "none";
+    $("gKickBtn").style.display = st.is_server ? "inline-flex" : "none";
+
+    const badge = $("gModeBadge");
+    badge.textContent = st.is_server ? `Server :${st.port}` : (st.active ? `@${st.username}` : "Chưa vào");
+    badge.className = "pill " + (st.active ? "ok" : "");
+
+    if (st.active) {
+      $("gActiveTitle").textContent = st.is_server ? `Chủ phòng (Admin) · :${st.port}` : `Online · @${st.username}`;
+      $("gEndpointInfo").textContent = `${st.local_ep || ""}${st.udp_active ? " · UDP OK" : ""}`;
+    } else {
+      if (av.active || av.livestreaming) av.stop();
+      gWatching.clear();
+    }
+
+    const me = gMyName();
+    $("gMeName").textContent = me;
+    $("gMeAv").textContent = me.slice(0, 1).toUpperCase();
+    $("gMeAv").style.background = avatarColor(me);
+    $("gMeSub").textContent = st.active ? (st.media_transport === "udp" ? "⚡ UDP Media Ready" : "🐢 TCP Legacy") : "Chưa kết nối";
+    $("gTransportSel").value = st.media_transport || "udp";
+
+    gRenderMembers();
+    gUpdateButtons();
+    gRenderVoiceTree();
+    gRenderStage();
+    gRenderGame(st.game);
+  }
+
+  function gAppendChat(ev) {
+    const box = $("gChatList");
+    if (ev.kind === "sys") {
+      box.insertAdjacentHTML("beforeend", `<div class="feed-sys">${escHtml(ev.time)} · ${escHtml(ev.text)}</div>`);
+    } else if (ev.kind === "msg") {
+      box.insertAdjacentHTML("beforeend", `
+        <div class="dc-msg${ev.is_dm ? ' dm' : ''}">
+          <div class="dc-av" style="width:32px;height:32px;background:${avatarColor(ev.sender)}">${escHtml(ev.sender.slice(0,1).toUpperCase())}</div>
+          <div style="flex:1;min-width:0;">
+            <div style="display:flex;gap:7px;align-items:baseline;">
+              <b style="color:${ev.is_me ? '#4ade80' : '#f2f3f5'};">${escHtml(ev.sender)}</b>
+              ${ev.is_dm ? '<span class="pill info" style="padding:0 6px;font-size:10px;">DM</span>' : ''}
+              <span style="font-size:11px;color:#949ba4;">${escHtml(ev.time)}</span>
+            </div>
+            <div style="color:#dbdee1;white-space:pre-wrap;word-break:break-word;">${escHtml(ev.text)}</div>
+          </div>
+        </div>`);
+    } else if (ev.kind === "open_game") {
+      gToggleGame(true); gSwitchGame(ev.tab);
+    }
+    box.scrollTop = box.scrollHeight;
+  }
+
+  // Đồng hồ đo gói UDP Group Chat mỗi 1.2s (tách riêng để không bao giờ gây vẽ lại DOM!)
+  setInterval(async () => {
+    if (!gState.active) return;
+    try {
+      const m = await apiJson("/api/group/metrics");
+      $("gmTx").textContent = m.tx_pkts || 0;
+      $("gmRx").textContent = m.rx_pkts || 0;
+      $("gmFr").textContent = m.rx_frames || 0;
+      $("gmMiss").textContent = m.rx_missing || 0;
+    } catch (e) {}
+  }, 1200);
+
+  // ==================== VÒNG LẶP LONG-POLL TỐC ĐỘ CAO ====================
+  let stateSeq = 0, eventSeq = 0, mediaSeq = 0;
+  async function mainPollLoop() {
+    while (true) {
+      try {
+        const res = await fetch(`/api/poll?s=${stateSeq}&e=${eventSeq}&m=${mediaSeq}&w=10`);
+        const data = await res.json();
+        stateSeq = data.state_seq ?? stateSeq;
+        eventSeq = data.event_seq ?? eventSeq;
+        mediaSeq = data.media_seq ?? mediaSeq;
+
+        // CHỈ cập nhật DOM khi state thực sự thay đổi (KHÔNG chạy khi chỉ có gói Audio/Video!)
+        if (data.state_changed && data.states) {
+          applySysInfo(data.states.sys_info);
+          applyB3TextState(data.states.b3_text);
+          applyB3VoiceState(data.states.b3_voice);
+          applyChat11State(data.states.b2_chat11);
+          applyFileState(data.states.b2_file);
+          applyGroupState(data.states.group);
+        }
+
+        for (const ev of (data.events || [])) {
+          if (ev.scope === "log") {
+            if (ev.kind === "log") pushLogItem(ev.item);
+            else if (ev.kind === "logs_cleared") {
+              allLogs = []; $("miniLogBox").innerHTML = ""; $("fullLogBox").innerHTML = ""; $("logCountBadge").textContent = "0 dòng";
+            }
+          } else if (ev.scope === "b3_text" && ev.kind === "rx") {
+            const f = $("b3RxFeed");
+            if (f.querySelector(".feed-sys")) f.innerHTML = "";
+            appendFeed("b3RxFeed", "msg", `${ev.proto} ${ev.peer}`, ev.text, false);
+          } else if (ev.scope === "b2_chat11") {
+            if (ev.kind === "srv_sys") appendFeed("c11SrvFeed", "sys", "", ev.text, false);
+            else if (ev.kind === "srv_msg") appendFeed("c11SrvFeed", "msg", ev.sender, ev.text, ev.is_me);
+            else if (ev.kind === "cli_sys") appendFeed("c11CliFeed", "sys", "", ev.text, false);
+            else if (ev.kind === "cli_msg") appendFeed("c11CliFeed", "msg", ev.sender, ev.text, ev.is_me);
+          } else if (ev.scope === "group") {
+            gAppendChat(ev);
+          }
+        }
+
+        for (const m of (data.media || [])) {
+          if (m.scope === "group") {
+            if (m.kind === "aud") {
+              av.playIncomingAudio(m.sender, m.data);
+            } else if (m.kind === "vid") {
+              if (m.data) gVidCache[m.sender] = m.data; else delete gVidCache[m.sender];
+              const img = $("vid_" + m.sender); const avEl = $("av_" + m.sender);
+              if (img) {
+                if (m.data) { img.src = "data:image/jpeg;base64," + m.data; img.style.display = "block"; if (avEl) avEl.style.display = "none"; }
+                else { img.style.display = "none"; if (avEl) avEl.style.display = "grid"; }
+              }
+            } else if (m.kind === "live") {
+              if (m.data) gLiveCache[m.sender] = m.data; else delete gLiveCache[m.sender];
+              const img = $("live_img_" + m.sender); const wEl = $("live_wait_" + m.sender);
+              if (img) {
+                if (m.data) { img.src = "data:image/jpeg;base64," + m.data; img.style.display = "block"; if (wEl) wEl.style.display = "none"; }
+                else { img.style.display = "none"; if (wEl) wEl.style.display = "block"; }
+              }
+            }
+          }
+        }
+      } catch (err) {
+        await new Promise(r => setTimeout(r, 450));
+      }
+    }
+  }
+
+  // Khởi tạo ban đầu
+  const initHash = (location.hash || "").replace("#", "");
+  if (["text", "voice", "chat11", "file", "group", "logs"].includes(initHash)) switchMainTab(initHash);
+  vToggleRole(); vToggleProto(); vLoadDevices(); gSwitchGame("caro");
+  mainPollLoop();
+</script>
+</body>
+</html>

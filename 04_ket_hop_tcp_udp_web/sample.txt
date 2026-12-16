@@ -1,0 +1,3 @@
+Hello from Socket Lab Unified (ASCII sample file)!
+Transport Layer: TCP guarantees ordered, reliable, byte-stream delivery.
+Port check: IP identifies the host, Port identifies the receiving socket/process.
