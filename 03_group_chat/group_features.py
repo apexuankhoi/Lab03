@@ -36,18 +36,26 @@ class RoomCoordinator:
         send_to_user: Callable[[str, str], None],
         broadcast_all: Callable[[str], None],
         on_admin_event: Callable[..., None],
-        on_admin_media: Callable[[str, str, str], None],
+        on_admin_media: Callable[..., None],
+        on_ingress_stats: Callable[[int, int], None] | None = None,
+        send_media_to_user: Callable[[str, str, str, int, str], None] | None = None,
     ) -> None:
         self.send_to_user = send_to_user
+        self.send_media_to_user = send_media_to_user
         self.broadcast_all = broadcast_all
         self.on_admin_event = on_admin_event
         self.on_admin_media = on_admin_media
+        self.on_ingress_stats = on_ingress_stats
         self.lock = threading.Lock()
+        self.ingress_drop_rate = 0.0
+        self.ingress_accepted = 0
+        self.ingress_dropped = 0
 
         self.call_members: dict[str, str] = {}  # username -> "voice" | "video"
         self.voice_flags: dict[str, dict[str, bool]] = {}  # username -> {muted, cam, live}
         self.live_streamers: set[str] = set()
         self.live_watchers: dict[str, set[str]] = {}  # streamer -> watcher usernames
+        self.live_unwatched: dict[str, set[str]] = {}  # streamer -> call members who clicked unwatch
         self.scores: dict[str, int] = {}
 
         # Caro state
@@ -140,8 +148,10 @@ class RoomCoordinator:
         changed_call = False
         changed_game = False
         stopped_watchers: list[str] = []
+        call_peers: list[str] = []
         with self.lock:
             if username in self.call_members:
+                call_peers = [m for m in self.call_members if m != username]
                 del self.call_members[username]
                 changed_call = True
             if username in self.voice_flags:
@@ -149,12 +159,16 @@ class RoomCoordinator:
                 changed_call = True
             if username in self.live_streamers:
                 self.live_streamers.discard(username)
-                stopped_watchers = list(self.live_watchers.pop(username, set()))
+                watchers = self.live_watchers.pop(username, set())
+                stopped_watchers = list((watchers | set(call_peers)) - {username})
+                self.live_unwatched.pop(username, None)
                 changed_call = True
             for wset in self.live_watchers.values():
                 if username in wset:
                     wset.discard(username)
                     changed_call = True
+            for uset in self.live_unwatched.values():
+                uset.discard(username)
             if self.caro["stage"] in ("waiting", "playing") and username in (
                 self.caro["x_player"],
                 self.caro["o_player"],
@@ -171,23 +185,44 @@ class RoomCoordinator:
                     "status": f"{username} đã rời phòng nên kèo Oẳn Tù Tì kết thúc.",
                 }
                 changed_game = True
-        for target in stopped_watchers:
-            if target == "Admin":
-                self.on_admin_media("live", username, "")
-            else:
-                self.send_to_user(target, f"AV_LIVE|{username}|")
+        if call_peers:
+            self._relay_media("vid", username, "", call_peers)
+        if stopped_watchers:
+            self._relay_media("live", username, "", stopped_watchers)
         if changed_call:
             self._push_call_sync()
         if changed_game:
             self._push_game_sync()
 
+    def _should_drop_client_pkt(self, sender: str) -> bool:
+        if sender == "Admin" or self.ingress_drop_rate <= 0.0:
+            if sender != "Admin":
+                self.ingress_accepted += 1
+            return False
+        dropped = self.ingress_drop_rate >= 100.0 or (random.random() * 100.0) < self.ingress_drop_rate
+        if dropped:
+            self.ingress_dropped += 1
+        else:
+            self.ingress_accepted += 1
+        if self.on_ingress_stats is not None:
+            self.on_ingress_stats(self.ingress_accepted, self.ingress_dropped)
+        return dropped
+
+    def _dispatch_user_media(self, target: str, media_kind: str, sender: str, fid: int, line: str) -> None:
+        if self.send_media_to_user is not None:
+            self.send_media_to_user(target, media_kind, sender, fid, line)
+        else:
+            self.send_to_user(target, line)
+
     def _relay_media(self, kind: str, sender: str, b64: str, targets: list[str]) -> None:
         proto = f"AV_{kind.upper()}"
+        out_line = f"{proto}|{sender}|{b64}"
+        m_kind = f"{kind}_clear" if (kind in ("vid", "live") and not b64) else kind
         for target in targets:
             if target == "Admin":
                 self.on_admin_media(kind, sender, b64)
             else:
-                self.send_to_user(target, f"{proto}|{sender}|{b64}")
+                self._dispatch_user_media(target, m_kind, sender, 0, out_line)
 
     def handle_call_proto(self, sender: str, line: str) -> bool:
         if line.startswith("CALL_JOIN|"):
@@ -206,8 +241,10 @@ class RoomCoordinator:
         if line == "CALL_LEAVE":
             removed = False
             stopped_watchers: list[str] = []
+            call_peers: list[str] = []
             with self.lock:
                 if sender in self.call_members:
+                    call_peers = [m for m in self.call_members if m != sender]
                     del self.call_members[sender]
                     removed = True
                 if sender in self.voice_flags:
@@ -215,10 +252,17 @@ class RoomCoordinator:
                     removed = True
                 if sender in self.live_streamers:
                     self.live_streamers.discard(sender)
-                    stopped_watchers = list(self.live_watchers.pop(sender, set()))
+                    watchers = self.live_watchers.pop(sender, set())
+                    stopped_watchers = list((watchers | set(call_peers)) - {sender})
+                    self.live_unwatched.pop(sender, None)
                     removed = True
+                for uset in self.live_unwatched.values():
+                    uset.discard(sender)
             if removed:
-                self._relay_media("live", sender, "", stopped_watchers)
+                if call_peers:
+                    self._relay_media("vid", sender, "", call_peers)
+                if stopped_watchers:
+                    self._relay_media("live", sender, "", stopped_watchers)
                 self._push_call_sync()
                 msg = f"{sender} đã rời kênh thoại."
                 self.broadcast_all(f"[HỆ THỐNG] {msg}")
@@ -228,17 +272,25 @@ class RoomCoordinator:
         if line.startswith("VSTATE|"):
             parts = line.split("|")
             if len(parts) >= 3:
+                cam_turned_off_peers: list[str] = []
                 with self.lock:
                     flags = self.voice_flags.setdefault(sender, {"muted": False, "cam": False, "live": False})
+                    was_cam = bool(flags.get("cam"))
+                    now_cam = parts[2] == "1"
                     flags["muted"] = parts[1] == "1"
-                    flags["cam"] = parts[2] == "1"
+                    flags["cam"] = now_cam
                     flags["live"] = sender in self.live_streamers
+                    if was_cam and not now_cam:
+                        cam_turned_off_peers = [m for m in self.call_members if m != sender]
+                if cam_turned_off_peers:
+                    self._relay_media("vid", sender, "", cam_turned_off_peers)
                 self._push_call_sync()
             return True
 
         if line == "LIVE_START":
             with self.lock:
                 self.live_streamers.add(sender)
+                self.live_unwatched.pop(sender, None)
                 flags = self.voice_flags.setdefault(sender, {"muted": False, "cam": False, "live": True})
                 flags["live"] = True
                 watchers = self.live_watchers.setdefault(sender, set())
@@ -258,7 +310,10 @@ class RoomCoordinator:
                 if sender in self.live_streamers:
                     self.live_streamers.discard(sender)
                     was_live = True
-                stopped_watchers = list(self.live_watchers.pop(sender, set()))
+                call_peers = [m for m in self.call_members if m != sender]
+                watchers = self.live_watchers.pop(sender, set())
+                stopped_watchers = list((watchers | set(call_peers)) - {sender})
+                self.live_unwatched.pop(sender, None)
                 if sender in self.voice_flags:
                     self.voice_flags[sender]["live"] = False
             if was_live:
@@ -275,6 +330,8 @@ class RoomCoordinator:
                 with self.lock:
                     if streamer in self.live_streamers:
                         self.live_watchers.setdefault(streamer, set()).add(sender)
+                    if streamer in self.live_unwatched:
+                        self.live_unwatched[streamer].discard(sender)
                 self._push_call_sync()
             return True
 
@@ -283,15 +340,19 @@ class RoomCoordinator:
             with self.lock:
                 if streamer in self.live_watchers:
                     self.live_watchers[streamer].discard(sender)
+                if streamer:
+                    self.live_unwatched.setdefault(streamer, set()).add(sender)
             self._push_call_sync()
             if sender == "Admin":
                 self.on_admin_media("live", streamer, "")
             else:
-                self.send_to_user(sender, f"AV_LIVE|{streamer}|")
+                self._dispatch_user_media(sender, "live_clear", streamer, 0, f"AV_LIVE|{streamer}|")
             return True
 
         if line.startswith("AV_AUD|"):
             b64 = line[7:]
+            if self._should_drop_client_pkt(sender):
+                return True
             with self.lock:
                 targets = set(name for name in self.call_members if name != sender)
                 if sender in self.live_streamers:
@@ -299,8 +360,68 @@ class RoomCoordinator:
             self._relay_media("aud", sender, b64, list(targets))
             return True
 
+        if line.startswith("AV_VIDS|"):
+            parts = line.split("|", 6)
+            if len(parts) == 7:
+                if self._should_drop_client_pkt(sender):
+                    return True
+                _, idx_s, tot_s, fid_s, w_s, h_s, b64 = parts
+                fid_val = int(fid_s)
+                with self.lock:
+                    targets = [name for name in self.call_members if name != sender]
+                out_line = f"AV_VIDS|{sender}|{idx_s}|{tot_s}|{fid_s}|{w_s}|{h_s}|{b64}"
+                for target in targets:
+                    if target == "Admin":
+                        self.on_admin_media(
+                            "vids",
+                            sender,
+                            b64,
+                            slice_idx=int(idx_s),
+                            total_slices=int(tot_s),
+                            fid=fid_val,
+                            w=int(w_s),
+                            h=int(h_s),
+                        )
+                    else:
+                        self._dispatch_user_media(target, "vids", sender, fid_val, out_line)
+            return True
+
+        if line.startswith("AV_LIVES|"):
+            parts = line.split("|", 6)
+            if len(parts) == 7:
+                if self._should_drop_client_pkt(sender):
+                    return True
+                _, idx_s, tot_s, fid_s, w_s, h_s, b64 = parts
+                fid_val = int(fid_s)
+                with self.lock:
+                    unwatched = self.live_unwatched.get(sender, set())
+                    targets = set(self.live_watchers.get(sender, set()))
+                    if sender in self.live_streamers:
+                        for m in self.call_members:
+                            if m != sender and m not in unwatched:
+                                targets.add(m)
+                    targets.discard(sender)
+                out_line = f"AV_LIVES|{sender}|{idx_s}|{tot_s}|{fid_s}|{w_s}|{h_s}|{b64}"
+                for target in targets:
+                    if target == "Admin":
+                        self.on_admin_media(
+                            "lives",
+                            sender,
+                            b64,
+                            slice_idx=int(idx_s),
+                            total_slices=int(tot_s),
+                            fid=fid_val,
+                            w=int(w_s),
+                            h=int(h_s),
+                        )
+                    else:
+                        self._dispatch_user_media(target, "lives", sender, fid_val, out_line)
+            return True
+
         if line.startswith("AV_VID|"):
             b64 = line[7:]
+            if b64 and self._should_drop_client_pkt(sender):
+                return True
             with self.lock:
                 targets = [name for name in self.call_members if name != sender]
             self._relay_media("vid", sender, b64, targets)
@@ -308,11 +429,14 @@ class RoomCoordinator:
 
         if line.startswith("AV_LIVE|"):
             b64 = line[8:]
+            if b64 and self._should_drop_client_pkt(sender):
+                return True
             with self.lock:
+                unwatched = self.live_unwatched.get(sender, set())
                 targets = set(self.live_watchers.get(sender, set()))
                 if sender in self.live_streamers:
                     for m in self.call_members:
-                        if m != sender:
+                        if m != sender and m not in unwatched:
                             targets.add(m)
                 targets.discard(sender)
             self._relay_media("live", sender, b64, list(targets))
@@ -692,6 +816,29 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
         </div>
       </header>
 
+      <!-- THANH KÉO THẢ MỨC ĐỘ GIÁN ĐOẠN / DROP GÓI DỮ LIỆU CLIENT -> SERVER -->
+      <div class="drop-sim-bar">
+        <div class="drop-slider-wrap">
+          <span style="font-weight:700;color:#fda4af;">⚡ {'Gián đoạn gói nhận từ Client → Server' if is_server else 'Gián đoạn gói gửi đi (Client → Server Drop)'}:</span>
+          <input id="dropSlider" class="drop-range" type="range" min="0" max="100" step="1" value="0" oninput="onDropSliderChange(this.value)" />
+          <span id="dropPctPill" class="drop-pct-pill">0%</span>
+          <button class="drop-preset-btn" onclick="setDropPreset(0)">0%</button>
+          <button class="drop-preset-btn" onclick="setDropPreset(25)">25%</button>
+          <button class="drop-preset-btn" onclick="setDropPreset(55)">55%</button>
+          <button class="drop-preset-btn" onclick="setDropPreset(85)">85%</button>
+          <button class="drop-preset-btn" style="border-color:rgba(244,63,94,0.45);color:#fda4af;" onclick="setDropPreset(100)">100% (Ngắt)</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:#dbdee1;font-size:11.5px;" title="Tái hiện vệt lệch/nhiễu khối ảnh tại đúng các dải gói bị rớt">
+            <input id="glitchChk" type="checkbox" checked onchange="av.showGlitch = this.checked" />
+            <span>Hiệu ứng vỡ dải mất gói</span>
+          </label>
+          <span style="font-family:var(--font-mono);font-size:11.5px;color:#949ba4;">
+            Gửi lọt: <b id="statSentPkts" style="color:#4ade80;">0</b> · Drop: <b id="statDropPkts" style="color:#f43f5e;">0</b>
+          </span>
+        </div>
+      </div>
+
       <div id="errorCard" class="error-card hidden" style="margin:8px 14px 0;">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#f43f5e" stroke-width="2" style="flex-shrink:0;margin-top:2px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
         <div><div id="errorTitle" class="error-title"></div><div id="errorDetail" class="error-detail"></div></div>
@@ -926,6 +1073,7 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
       watchingSet.delete(streamer);
       unwatchedExplicit.add(streamer);
       delete cachedLiveFrames[streamer];
+      av.clearPeerStream("lives", streamer);
       if (!av.active && watchingSet.size === 0 && !av.livestreaming) av.canHear = false;
       if (focusedTileKey === "live_" + streamer) focusedTileKey = null;
       await postAction({{ action: "live_unwatch", streamer }});
@@ -1195,33 +1343,43 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
         if (item.isSelf) {{
           tile.innerHTML = `
             <span class="live-badge"><span class="live-badge-dot"></span>LIVE</span>
+            <span id="loss_self_live" class="loss-badge"></span>
             <span class="tile-zoom-hint">${{isFocused ? 'Thu về lưới' : 'Phóng to'}}</span>
             <video id="localLivePreviewVid" muted autoplay playsinline></video>
+            <canvas id="selfLiveDropCvs" style="display:none;"></canvas>
             <div class="video-label">🖥️ ${{escHtml(item.name)}} (Bạn đang Live)</div>`;
         }} else {{
           const cached = cachedLiveFrames[item.name] || "";
+          const hasBuf = !!av.peerBuffers["lives:" + item.name];
           tile.innerHTML = `
             <span class="live-badge"><span class="live-badge-dot"></span>LIVE</span>
+            <span id="loss_live_${{escHtml(item.name)}}" class="loss-badge"></span>
             <span class="tile-zoom-hint">${{isFocused ? 'Thu về lưới' : 'Phóng to'}}</span>
             <button onclick="event.stopPropagation();unwatchStream('${{escHtml(item.name)}}')" style="position:absolute;bottom:8px;right:8px;z-index:3;padding:3px 8px;border-radius:5px;border:none;background:rgba(218,55,60,0.9);color:#fff;font-size:11px;font-weight:700;cursor:pointer;">Ngừng xem</button>
-            <div id="live_wait_${{escHtml(item.name)}}" class="video-avatar-fallback" style="width:auto;height:auto;border-radius:8px;padding:12px 16px;font-size:13px;background:#2b2d31;${{cached ? 'display:none;' : ''}}">Đang tải stream của ${{escHtml(item.name)}}...</div>
-            <img id="live_img_${{escHtml(item.name)}}" src="${{cached ? 'data:image/jpeg;base64,' + cached : ''}}" style="display:${{cached ? 'block' : 'none'}};" />
+            <div id="live_wait_${{escHtml(item.name)}}" class="video-avatar-fallback" style="width:auto;height:auto;border-radius:8px;padding:12px 16px;font-size:13px;background:#2b2d31;${{(cached || hasBuf) ? 'display:none;' : ''}}">Đang tải stream của ${{escHtml(item.name)}}...</div>
+            <canvas id="live_cvs_${{escHtml(item.name)}}" style="display:${{hasBuf ? 'block' : 'none'}};"></canvas>
+            <img id="live_img_${{escHtml(item.name)}}" src="${{cached ? 'data:image/jpeg;base64,' + cached : ''}}" style="display:${{(cached && !hasBuf) ? 'block' : 'none'}};" />
             <div class="video-label">🖥️ ${{escHtml(item.name)}} đang Live</div>`;
         }}
       }} else {{
         if (item.isSelf) {{
           const showVid = !av.camOff;
           tile.innerHTML = `
+            <span id="loss_self_cam" class="loss-badge"></span>
             <span class="tile-zoom-hint">${{isFocused ? 'Thu về lưới' : 'Phóng to'}}</span>
             <div id="av_self" class="video-avatar-fallback" style="background:${{avatarColor(item.name)}};${{showVid ? 'display:none;' : ''}}">${{escHtml(item.name.slice(0,1).toUpperCase())}}</div>
             <video id="localPreviewVid" muted autoplay playsinline style="display:${{showVid ? 'block' : 'none'}};"></video>
+            <canvas id="selfDropPreviewCvs" style="display:none;"></canvas>
             <div class="video-label">${{escHtml(item.name)}} (Bạn)${{item.muted ? ' 🔇' : ''}}</div>`;
         }} else {{
           const cached = cachedVidFrames[item.name] || "";
+          const hasBuf = !!av.peerBuffers["vids:" + item.name];
           tile.innerHTML = `
+            <span id="loss_vid_${{escHtml(item.name)}}" class="loss-badge"></span>
             <span class="tile-zoom-hint">${{isFocused ? 'Thu về lưới' : 'Phóng to'}}</span>
-            <div id="av_${{escHtml(item.name)}}" class="video-avatar-fallback" style="background:${{avatarColor(item.name)}};${{cached ? 'display:none;' : ''}}">${{escHtml(item.name.slice(0,1).toUpperCase())}}</div>
-            <img id="vid_${{escHtml(item.name)}}" src="${{cached ? 'data:image/jpeg;base64,' + cached : ''}}" style="display:${{cached ? 'block' : 'none'}};" />
+            <div id="av_${{escHtml(item.name)}}" class="video-avatar-fallback" style="background:${{avatarColor(item.name)}};${{(cached || hasBuf) ? 'display:none;' : ''}}">${{escHtml(item.name.slice(0,1).toUpperCase())}}</div>
+            <canvas id="vid_cvs_${{escHtml(item.name)}}" style="display:${{hasBuf ? 'block' : 'none'}};"></canvas>
+            <img id="vid_${{escHtml(item.name)}}" src="${{cached ? 'data:image/jpeg;base64,' + cached : ''}}" style="display:${{(cached && !hasBuf) ? 'block' : 'none'}};" />
             <div class="video-label">${{escHtml(item.name)}}${{item.muted ? ' 🔇' : ''}}</div>`;
         }}
       }}
@@ -1242,8 +1400,15 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
       document.getElementById("stageFocusPill").style.display = focusItem ? "inline-flex" : "none";
       document.getElementById("clearFocusBtn").style.display = focusItem ? "inline-flex" : "none";
 
-      const sig = tiles.map(t => t.key + ":" + (t.muted ? 1 : 0)).join("|") + "::" + (focusItem ? focusItem.key : "");
+      const sig = tiles.map(t => t.key).join("|") + "::" + (focusItem ? focusItem.key : "");
       if (sig === lastStageSig) {{
+        for (const t of tiles) {{
+          if (t.kind === "cam") {{
+            const tileEl = document.getElementById("tile_" + t.name);
+            const lbl = tileEl ? tileEl.querySelector(".video-label") : null;
+            if (lbl) lbl.textContent = t.name + (t.isSelf ? " (Bạn)" : "") + (t.muted ? " 🔇" : "");
+          }}
+        }}
         av.syncLocalPreviews();
         return;
       }}
@@ -1270,6 +1435,7 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
         for (const t of tiles) grid.appendChild(createTileElement(t, false));
       }}
       av.syncLocalPreviews();
+      av.restorePeerCanvases();
     }}
 
     function appendSystem(text, time) {{
@@ -1333,10 +1499,17 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
       renderVoiceTree();
     }}
 
+    function clearCachedRemoteMedia() {{
+      for (const k of Object.keys(cachedVidFrames)) delete cachedVidFrames[k];
+      for (const k of Object.keys(cachedLiveFrames)) delete cachedLiveFrames[k];
+      av.clearAllPeerStreams();
+    }}
+
     async function leaveVoiceOrWatch() {{
       const hadCall = av.active || av.livestreaming;
       av.stop();
       av.canHear = false;
+      clearCachedRemoteMedia();
       for (const s of Array.from(watchingSet)) {{
         await postAction({{ action: "live_unwatch", streamer: s }});
       }}
@@ -1435,6 +1608,7 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
           jb.disabled = false; jb.textContent = "Vào Phòng"; jb.className = "btn btn-primary";
           dmTarget = null; document.getElementById("dmStrip").classList.remove("show");
           if (av.active || av.livestreaming) av.stop();
+          clearCachedRemoteMedia();
           watchingSet.clear();
         }}
         msgInput.disabled = !st.connected;
@@ -1455,6 +1629,29 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
       const liveStreamers = new Set((st.live || {{}}).streamers || []);
       for (const w of Array.from(watchingSet)) {{
         if (!liveStreamers.has(w)) watchingSet.delete(w);
+      }}
+      const callSetNow = new Set((st.call_users || []).map(u => u.name));
+      const liveFlags = (st.live && st.live.flags) || {{}};
+      for (const k of Object.keys(cachedVidFrames)) {{
+        if (!callSetNow.has(k) || (liveFlags[k] && liveFlags[k].cam === false)) {{
+          delete cachedVidFrames[k];
+        }}
+      }}
+      for (const k of Object.keys(cachedLiveFrames)) {{
+        if (!liveStreamers.has(k)) delete cachedLiveFrames[k];
+      }}
+      for (const key of Object.keys(av.peerBuffers)) {{
+        if (key.startsWith("vids:")) {{
+          const peer = key.slice(5);
+          if (!callSetNow.has(peer) || (liveFlags[peer] && liveFlags[peer].cam === false)) {{
+            av.updateIncomingVideo(peer, "");
+          }}
+        }} else if (key.startsWith("lives:")) {{
+          const peer = key.slice(6);
+          if (!liveStreamers.has(peer)) {{
+            av.updateIncomingLive(peer, "");
+          }}
+        }}
       }}
 
       const errCard = document.getElementById("errorCard");
@@ -1501,6 +1698,7 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
 
     async function leaveRoom() {{
       if (av.active || av.livestreaming) av.stop();
+      clearCachedRemoteMedia();
       watchingSet.clear();
       await postAction({{ action: "quit" }});
     }}
@@ -1512,6 +1710,50 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
     if (!IS_SERVER) document.getElementById("nameInput").addEventListener("keydown", e => {{ if (e.key === "Enter") toggleJoin(); }});
     msgInput.addEventListener("keydown", e => {{ if (e.key === "Enter" && !e.shiftKey) {{ e.preventDefault(); sendMainMsg(); }} }});
 
+    let _dropPostTimer = null;
+    function styleDropPill(val) {{
+      const pill = document.getElementById("dropPctPill");
+      pill.textContent = val + "%";
+      if (val === 0) {{
+        pill.style.background = "rgba(35, 165, 90, 0.18)";
+        pill.style.color = "#4ade80";
+        pill.style.borderColor = "rgba(35, 165, 90, 0.4)";
+      }} else if (val <= 35) {{
+        pill.style.background = "rgba(245, 158, 11, 0.2)";
+        pill.style.color = "#fbbf24";
+        pill.style.borderColor = "rgba(245, 158, 11, 0.45)";
+      }} else {{
+        pill.style.background = "rgba(244, 63, 94, 0.22)";
+        pill.style.color = "#fda4af";
+        pill.style.borderColor = "rgba(244, 63, 94, 0.5)";
+      }}
+    }}
+
+    function onDropSliderChange(rawVal) {{
+      const val = Math.max(0, Math.min(100, parseInt(rawVal, 10) || 0));
+      styleDropPill(val);
+      av.setDropPreviewRate(val);
+      clearTimeout(_dropPostTimer);
+      _dropPostTimer = setTimeout(() => {{
+        postAction({{ action: "set_drop_rate", rate: val }}).catch(() => {{}});
+      }}, 35);
+    }}
+
+    function setDropPreset(val) {{
+      const sl = document.getElementById("dropSlider");
+      sl.value = val;
+      onDropSliderChange(val);
+    }}
+
+    setInterval(async () => {{
+      try {{
+        const res = await fetch("/api/drop-stats");
+        const st = await res.json();
+        document.getElementById("statSentPkts").textContent = st.tx_sent || 0;
+        document.getElementById("statDropPkts").textContent = st.tx_dropped || 0;
+      }} catch (e) {{}}
+    }}, 700);
+
     async function pollLoop() {{
       while (true) {{
         try {{
@@ -1519,7 +1761,9 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
           const data = await res.json();
           lastSeq = data.seq;
           lastMediaSeq = data.media_seq || lastMediaSeq;
-          applyState(data.state);
+          if (data.state && data.state_changed !== false) {{
+            applyState(data.state);
+          }}
           for (const ev of data.events) {{
             if (ev.kind === "msg") appendMessage(ev);
             else if (ev.kind === "sys") appendSystem(ev.text, ev.time);
@@ -1527,7 +1771,9 @@ def build_group_html(role: str, port: int, max_clients: int) -> str:
           }}
           for (const m of (data.media || [])) {{
             if (m.kind === "aud") av.playIncomingAudio(m.sender, m.data);
-            else if (m.kind === "vid") {{
+            else if (m.kind === "vids" || m.kind === "lives" || m.kind === "self_vids" || m.kind === "self_lives") {{
+              av.updateIncomingSlice(m);
+            }} else if (m.kind === "vid") {{
               if (m.data) cachedVidFrames[m.sender] = m.data;
               else delete cachedVidFrames[m.sender];
               av.updateIncomingVideo(m.sender, m.data);

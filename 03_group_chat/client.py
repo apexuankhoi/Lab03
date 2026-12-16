@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import collections
 import json
+import random
 import socket
 import sys
 import threading
@@ -76,6 +78,10 @@ def connect_to_server(sock: socket.socket, host: str, port: int) -> None:
     if not (1 <= port <= 65535):
         raise ConnectError(f"Cổng không hợp lệ ({port}). Port phải nằm trong khoảng 1-65535.")
 
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
     sock.settimeout(CONNECT_TIMEOUT)
     try:
         sock.connect((host, port))
@@ -88,9 +94,79 @@ def connect_to_server(sock: socket.socket, host: str, port: int) -> None:
             pass
 
 
-def send_line(sock: socket.socket, text: str) -> None:
+def encode_line(text: str) -> bytes:
     clean_text = text.replace("\r", " ").replace("\n", " ")
-    sock.sendall((clean_text + "\n").encode(ENCODING))
+    return (clean_text + "\n").encode(ENCODING)
+
+
+def send_line(sock: socket.socket, text: str) -> None:
+    sock.sendall(encode_line(text))
+
+
+class OutboundMediaWorker:
+    """Gửi media bất đồng bộ từ Client lên Server: gộp toàn bộ dải của 1 frame vào 1 syscall và tự bỏ frame cũ khi nghẽn."""
+
+    def __init__(self, sock: socket.socket, send_lock: threading.Lock) -> None:
+        self.sock = sock
+        self.send_lock = send_lock
+        self._cond = threading.Condition()
+        self._closed = False
+        self._clears: collections.deque[bytes] = collections.deque()
+        self._aud: collections.deque[bytes] = collections.deque(maxlen=20)
+        self._frames: dict[str, bytes] = {}
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._clears.clear()
+            self._aud.clear()
+            self._frames.clear()
+            self._cond.notify_all()
+
+    def put_aud(self, payload: bytes) -> None:
+        with self._cond:
+            if not self._closed:
+                self._aud.append(payload)
+                self._cond.notify()
+
+    def put_frame(self, stream_key: str, payload: bytes) -> None:
+        with self._cond:
+            if not self._closed:
+                self._frames[stream_key] = payload
+                self._cond.notify()
+
+    def put_clear(self, stream_key: str, payload: bytes) -> None:
+        with self._cond:
+            if not self._closed:
+                self._frames.pop(stream_key, None)
+                self._clears.append(payload)
+                self._cond.notify()
+
+    def _loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._closed and not (self._clears or self._aud or self._frames):
+                    self._cond.wait()
+                if self._closed:
+                    return
+                if self._clears:
+                    chunk = b"".join(self._clears)
+                    self._clears.clear()
+                elif self._aud:
+                    items: list[bytes] = []
+                    while self._aud and len(items) < 4:
+                        items.append(self._aud.popleft())
+                    chunk = b"".join(items)
+                else:
+                    k = next(iter(self._frames))
+                    chunk = self._frames.pop(k)
+            try:
+                with self.send_lock:
+                    self.sock.sendall(chunk)
+            except OSError:
+                self.close()
+                return
 
 
 def recv_line(sock: socket.socket, max_bytes: int = MAX_LINE_BYTES) -> str | None:
@@ -118,11 +194,15 @@ class GroupChatClientApp:
         self.lock = threading.Lock()
         self.send_lock = threading.Lock()
         self.sock: socket.socket | None = None
+        self.outbox: OutboundMediaWorker | None = None
         self.stop_event = threading.Event()
         self.connected = False
         self.connecting = False
         self.username = ""
         self.math_qid = 0
+        self.tx_drop_rate = 0.0  # Tỉ lệ % gián đoạn/drop gói gửi từ Client -> Server (0..100)
+        self.tx_sent_pkts = 0
+        self.tx_dropped_pkts = 0
         self.ui = WebUIController(
             build_group_html("client", PORT, 20),
             on_action=self.handle_action,
@@ -153,28 +233,117 @@ class GroupChatClientApp:
         except OSError:
             return False
 
+    def _should_drop_tx(self) -> bool:
+        rate = self.tx_drop_rate
+        if rate <= 0.0:
+            return False
+        if rate >= 100.0:
+            return True
+        return (random.random() * 100.0) < rate
+
+    def _push_drop_stats(self) -> None:
+        self.ui.set_drop_stats(
+            drop_rate=self.tx_drop_rate,
+            tx_sent=self.tx_sent_pkts,
+            tx_dropped=self.tx_dropped_pkts,
+        )
+
     def handle_media(self, payload: dict[str, Any]) -> None:
         if not self.connected:
             return
+        with self.lock:
+            outbox = self.outbox
+        if outbox is None:
+            return
         kind = payload.get("kind")
         if kind == "aud" and payload.get("data"):
-            self._send_proto(f"AV_AUD|{payload['data']}")
+            if self._should_drop_tx():
+                self.tx_dropped_pkts += 1
+            else:
+                outbox.put_aud(encode_line(f"AV_AUD|{payload['data']}"))
+                self.tx_sent_pkts += 1
+            self._push_drop_stats()
+        elif kind in ("vid_batch", "live_batch"):
+            slices = payload.get("slices") or []
+            total = len(slices)
+            if total == 0:
+                return
+            fid = int(payload.get("fid") or 0)
+            w = int(payload.get("w") or 384)
+            h = int(payload.get("h") or 288)
+            proto_prefix = "AV_VIDS" if kind == "vid_batch" else "AV_LIVES"
+            self_kind = "self_vids" if kind == "vid_batch" else "self_lives"
+            stream_key = "vid" if kind == "vid_batch" else "live"
+            drop_active = self.tx_drop_rate > 0.0
+            batch_chunks: list[bytes] = []
+
+            for idx, b64_slice in enumerate(slices):
+                if not b64_slice:
+                    continue
+                if self._should_drop_tx():
+                    self.tx_dropped_pkts += 1
+                    if drop_active:
+                        self.ui.emit_media(
+                            self_kind,
+                            sender=self.username or "Bạn",
+                            slice_idx=idx,
+                            total_slices=total,
+                            fid=fid,
+                            w=w,
+                            h=h,
+                            dropped=True,
+                            data="",
+                        )
+                else:
+                    batch_chunks.append(
+                        encode_line(f"{proto_prefix}|{idx}|{total}|{fid}|{w}|{h}|{b64_slice}")
+                    )
+                    self.tx_sent_pkts += 1
+                    if drop_active:
+                        self.ui.emit_media(
+                            self_kind,
+                            sender=self.username or "Bạn",
+                            slice_idx=idx,
+                            total_slices=total,
+                            fid=fid,
+                            w=w,
+                            h=h,
+                            dropped=False,
+                            data=b64_slice,
+                        )
+            if batch_chunks:
+                outbox.put_frame(stream_key, b"".join(batch_chunks))
+            self._push_drop_stats()
         elif kind == "vid" and payload.get("data"):
-            self._send_proto(f"AV_VID|{payload['data']}")
+            if self._should_drop_tx():
+                self.tx_dropped_pkts += 1
+            else:
+                outbox.put_frame("vid", encode_line(f"AV_VID|{payload['data']}"))
+                self.tx_sent_pkts += 1
+            self._push_drop_stats()
         elif kind == "vid_off":
-            self._send_proto("AV_VID|")
+            outbox.put_clear("vid", encode_line("AV_VID|"))
         elif kind == "live" and payload.get("data"):
-            self._send_proto(f"AV_LIVE|{payload['data']}")
+            if self._should_drop_tx():
+                self.tx_dropped_pkts += 1
+            else:
+                outbox.put_frame("live", encode_line(f"AV_LIVE|{payload['data']}"))
+                self.tx_sent_pkts += 1
+            self._push_drop_stats()
         elif kind == "live_stop":
-            self._send_proto("LIVE_STOP")
+            outbox.put_clear("live", encode_line("LIVE_STOP"))
 
     def close_socket(self) -> None:
         self.stop_event.set()
         with self.lock:
             sock = self.sock
+            outbox = self.outbox
             self.sock = None
+            self.outbox = None
             self.connected = False
             self.connecting = False
+        if outbox is not None:
+            outbox.close()
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
@@ -215,6 +384,15 @@ class GroupChatClientApp:
             )
             threading.Thread(target=self._join_and_recv, args=(host, port, username), daemon=True).start()
             return {"ok": True}
+
+        if action == "set_drop_rate":
+            rate = float(payload.get("rate", 0.0))
+            self.tx_drop_rate = max(0.0, min(100.0, rate))
+            if payload.get("reset_counts"):
+                self.tx_sent_pkts = 0
+                self.tx_dropped_pkts = 0
+            self._push_drop_stats()
+            return {"ok": True, "rate": self.tx_drop_rate}
 
         if action == "call_join":
             mode = "video" if payload.get("mode") == "video" else "voice"
@@ -293,6 +471,10 @@ class GroupChatClientApp:
     def _join_and_recv(self, host: str, port: int, username: str) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
             connect_to_server(sock, host, port)
             reader = BufferedLineReader(sock, max_bytes=MAX_LINE_BYTES)
             prompt = reader.readline(ENCODING)
@@ -318,6 +500,7 @@ class GroupChatClientApp:
 
             with self.lock:
                 self.sock = sock
+                self.outbox = OutboundMediaWorker(sock, self.send_lock)
                 self.connecting = False
                 self.connected = True
                 self.username = username
@@ -333,9 +516,15 @@ class GroupChatClientApp:
             )
             self.ui.emit("sys", text=result.split("|", 1)[1])
 
+            unnotified_slices = 0
             while not self.stop_event.is_set():
+                if unnotified_slices > 0 and not reader.has_buffered_line():
+                    self.ui.flush_media()
+                    unnotified_slices = 0
                 raw = reader.readline(ENCODING)
                 if raw is None:
+                    if unnotified_slices > 0:
+                        self.ui.flush_media()
                     if not self.stop_event.is_set():
                         self._on_disconnect("Server đã đóng kết nối.")
                     break
@@ -362,6 +551,38 @@ class GroupChatClientApp:
                     parts = raw.split("|", 2)
                     if len(parts) == 3:
                         self.ui.emit_media("aud", sender=parts[1], data=parts[2])
+                elif raw.startswith("AV_VIDS|"):
+                    parts = raw.split("|", 7)
+                    if len(parts) == 8:
+                        defer = reader.has_buffered_line() and unnotified_slices < 7
+                        self.ui.emit_media(
+                            "vids",
+                            _notify=not defer,
+                            sender=parts[1],
+                            slice_idx=int(parts[2]),
+                            total_slices=int(parts[3]),
+                            fid=int(parts[4]),
+                            w=int(parts[5]),
+                            h=int(parts[6]),
+                            data=parts[7],
+                        )
+                        unnotified_slices = (unnotified_slices + 1) if defer else 0
+                elif raw.startswith("AV_LIVES|"):
+                    parts = raw.split("|", 7)
+                    if len(parts) == 8:
+                        defer = reader.has_buffered_line() and unnotified_slices < 7
+                        self.ui.emit_media(
+                            "lives",
+                            _notify=not defer,
+                            sender=parts[1],
+                            slice_idx=int(parts[2]),
+                            total_slices=int(parts[3]),
+                            fid=int(parts[4]),
+                            w=int(parts[5]),
+                            h=int(parts[6]),
+                            data=parts[7],
+                        )
+                        unnotified_slices = (unnotified_slices + 1) if defer else 0
                 elif raw.startswith("AV_VID|"):
                     parts = raw.split("|", 2)
                     if len(parts) == 3:
@@ -400,9 +621,13 @@ class GroupChatClientApp:
 
     def _fail_join(self, err_msg: str) -> None:
         with self.lock:
+            outbox = self.outbox
+            self.outbox = None
             self.connecting = False
             self.connected = False
             self.sock = None
+        if outbox is not None:
+            outbox.close()
         self.ui.set_state(
             connecting=False,
             connected=False,

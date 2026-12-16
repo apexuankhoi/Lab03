@@ -571,9 +571,38 @@ body {
   border-color: rgba(242, 63, 66, 0.55);
   background: #07080a;
 }
-.video-tile img, .video-tile video {
+.video-tile img, .video-tile video, .video-tile canvas {
   width: 100%; height: 100%; object-fit: contain; display: block; background: #07080a;
 }
+.loss-badge {
+  position: absolute; top: 8px; right: 8px; z-index: 4;
+  display: none; align-items: center; gap: 5px;
+  padding: 3px 8px; border-radius: 6px;
+  background: rgba(220, 38, 38, 0.88); color: #fff;
+  font-size: 10.5px; font-weight: 800; font-family: var(--font-mono);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5); pointer-events: none;
+}
+.loss-badge.show { display: inline-flex; }
+.loss-badge.warn { background: rgba(217, 119, 6, 0.9); }
+.drop-sim-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 7px 14px; background: #232428; border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  font-size: 12px; flex-shrink: 0;
+}
+.drop-slider-wrap { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 260px; flex-wrap: wrap; }
+.drop-range {
+  flex: 1; min-width: 130px; max-width: 240px; accent-color: #f43f5e; cursor: pointer; height: 6px;
+}
+.drop-pct-pill {
+  min-width: 52px; text-align: center; padding: 2px 8px; border-radius: 999px;
+  font-family: var(--font-mono); font-weight: 800; font-size: 12px;
+  background: rgba(35, 165, 90, 0.18); color: #4ade80; border: 1px solid rgba(35, 165, 90, 0.4);
+}
+.drop-preset-btn {
+  padding: 2px 7px; border-radius: 5px; border: 1px solid rgba(255,255,255,0.1);
+  background: #2b2d31; color: #dbdee1; font-size: 11px; font-weight: 600; cursor: pointer;
+}
+.drop-preset-btn:hover { background: #3f4147; color: #fff; }
 .video-avatar-fallback {
   width: 58px; height: 58px; border-radius: 50%;
   display: grid; place-items: center;
@@ -952,7 +981,7 @@ async function postAction(payload) {
 }
 
 function postMedia(payload) {
-  fetch("/api/media", {
+  return fetch("/api/media", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -1022,7 +1051,61 @@ class AVEngine {
     this.capCanvas = null;
     this.liveVid = null;
     this.liveCanvas = null;
+    this.sliceCanvas = null;
+    this.sliceCanvases = [];
     this.ringTimer = null;
+    this.numSlices = 8;
+    this.vidFid = 0;
+    this.liveFid = 0;
+    this.vidBusy = false;
+    this.liveBusy = false;
+    this._vidGen = 0;
+    this._vidInFlight = Promise.resolve();
+    this._liveGen = 0;
+    this._liveInFlight = Promise.resolve();
+    this._audPending = 0;
+    this._audChain = Promise.resolve();
+    this._pendingBlits = {};
+    this._frameDecoders = {};
+    this.dropRate = 0;
+    this.showGlitch = true;
+    this.peerBuffers = {};
+    this.sliceTrackers = {};
+    this.watchdogTimer = setInterval(() => this._checkStreamFreeze(), 500);
+  }
+
+  _attachOffscreenVideo(el) {
+    el.muted = true;
+    el.playsInline = true;
+    el.autoplay = true;
+    el.style.cssText = "position:fixed;left:-16px;top:-16px;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:-1;";
+    if (document.body && !el.parentNode) {
+      document.body.appendChild(el);
+    }
+  }
+
+  _canvasToJpegB64(canvas, quality) {
+    return new Promise((resolve) => {
+      if (!canvas.toBlob) {
+        try {
+          resolve(canvas.toDataURL("image/jpeg", quality).split(",")[1] || "");
+        } catch (e) {
+          resolve("");
+        }
+        return;
+      }
+      canvas.toBlob((blob) => {
+        if (!blob) { resolve(""); return; }
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const res = typeof reader.result === "string" ? reader.result : "";
+          const comma = res.indexOf(",");
+          resolve(comma >= 0 ? res.slice(comma + 1) : "");
+        };
+        reader.onerror = () => resolve("");
+        reader.readAsDataURL(blob);
+      }, "image/jpeg", quality);
+    });
   }
 
   playRingtone() {
@@ -1106,6 +1189,8 @@ class AVEngine {
       this.processor = this.captureCtx.createScriptProcessor(2048, 1, 1);
       const silentGain = this.captureCtx.createGain();
       silentGain.gain.value = 0;
+      this._audPending = 0;
+      this._audChain = Promise.resolve();
 
       this.processor.onaudioprocess = (ev) => {
         if (!this.active) return;
@@ -1116,7 +1201,7 @@ class AVEngine {
         const mutedNow = this.micMuted || this.deafened;
         const meter = document.getElementById("micMeterFill");
         if (meter) meter.style.width = (mutedNow ? 0 : rms) + "%";
-        if (mutedNow) return;
+        if (mutedNow || this._audPending >= 3) return;
 
         const pcm = new Int16Array(input.length);
         for (let i = 0; i < input.length; i++) {
@@ -1126,7 +1211,11 @@ class AVEngine {
         const bytes = new Uint8Array(pcm.buffer);
         let bin = "";
         for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-        postMedia({ kind: "aud", data: btoa(bin) });
+        const payload = { kind: "aud", data: btoa(bin) };
+        this._audPending++;
+        this._audChain = this._audChain
+          .then(() => (this.active && !this.micMuted && !this.deafened) ? postMedia(payload) : null)
+          .finally(() => { this._audPending = Math.max(0, this._audPending - 1); });
       };
 
       src.connect(this.processor);
@@ -1135,128 +1224,201 @@ class AVEngine {
     } catch (e) {}
   }
 
+  async _sliceAndSend(srcCanvas, kindBatch, fid, isValidFn) {
+    const w = srcCanvas.width;
+    const h = srcCanvas.height;
+    const n = this.numSlices;
+    while (this.sliceCanvases.length < n) {
+      this.sliceCanvases.push(document.createElement("canvas"));
+    }
+    const encodeJobs = [];
+    for (let s = 0; s < n; s++) {
+      const y0 = Math.round((s * h) / n);
+      const y1 = Math.round(((s + 1) * h) / n);
+      const sh = Math.max(1, y1 - y0);
+      const sc = this.sliceCanvases[s];
+      if (sc.width !== w || sc.height !== sh) {
+        sc.width = w;
+        sc.height = sh;
+      }
+      const sctx = sc.getContext("2d", { alpha: false });
+      sctx.drawImage(srcCanvas, 0, y0, w, sh, 0, 0, w, sh);
+      encodeJobs.push(this._canvasToJpegB64(sc, 0.58));
+    }
+    const slices = await Promise.all(encodeJobs);
+    if (isValidFn && !isValidFn()) return;
+    return postMedia({ kind: kindBatch, fid, w, h, slices });
+  }
+
   _setupVideoLoop() {
     if (!this.hiddenVid) {
       this.hiddenVid = document.createElement("video");
-      this.hiddenVid.muted = true;
-      this.hiddenVid.playsInline = true;
-      this.hiddenVid.autoplay = true;
     }
+    this._attachOffscreenVideo(this.hiddenVid);
     if (!this.capCanvas) {
       this.capCanvas = document.createElement("canvas");
-      this.capCanvas.width = 480;
-      this.capCanvas.height = 360;
+      this.capCanvas.width = 400;
+      this.capCanvas.height = 296;
     }
     this.syncLocalPreviews();
     if (this.videoTimer) clearInterval(this.videoTimer);
     this.videoTimer = setInterval(() => {
-      if (!this.active || this.camOff) return;
+      if (!this.active || this.camOff || this.vidBusy) return;
       if (!this.hiddenVid.srcObject || this.hiddenVid.readyState < 2) return;
-      const vw = this.hiddenVid.videoWidth || 480;
-      const vh = this.hiddenVid.videoHeight || 360;
-      const outW = Math.min(480, vw);
+      const vw = this.hiddenVid.videoWidth || 400;
+      const vh = this.hiddenVid.videoHeight || 296;
+      const outW = Math.min(400, vw);
       const outH = Math.max(120, Math.round((outW * vh) / vw));
       if (this.capCanvas.width !== outW || this.capCanvas.height !== outH) {
         this.capCanvas.width = outW;
         this.capCanvas.height = outH;
       }
-      const ctx = this.capCanvas.getContext("2d");
+      const ctx = this.capCanvas.getContext("2d", { alpha: false });
       ctx.drawImage(this.hiddenVid, 0, 0, outW, outH);
-      const dataUrl = this.capCanvas.toDataURL("image/jpeg", 0.62);
-      const b64 = dataUrl.split(",")[1];
-      if (b64) {
-        postMedia({ kind: "vid", data: b64 });
-      }
-    }, 95);
+      this.vidBusy = true;
+      const gen = this._vidGen;
+      this.vidFid = (this.vidFid + 1) & 0x7fffffff;
+      const p = this._sliceAndSend(
+        this.capCanvas,
+        "vid_batch",
+        this.vidFid,
+        () => this.active && !this.camOff && gen === this._vidGen
+      ).finally(() => { this.vidBusy = false; });
+      this._vidInFlight = p;
+    }, 85);
   }
 
   _ensureLiveLoop() {
     if (!this.liveVid) {
       this.liveVid = document.createElement("video");
-      this.liveVid.muted = true;
-      this.liveVid.playsInline = true;
-      this.liveVid.autoplay = true;
     }
+    this._attachOffscreenVideo(this.liveVid);
     if (!this.liveCanvas) {
       this.liveCanvas = document.createElement("canvas");
-      this.liveCanvas.width = 800;
-      this.liveCanvas.height = 450;
+      this.liveCanvas.width = 768;
+      this.liveCanvas.height = 432;
     }
     this.syncLocalPreviews();
     if (this.liveTimer) clearInterval(this.liveTimer);
     this.liveTimer = setInterval(() => {
-      if (!this.livestreaming) return;
+      if (!this.livestreaming || this.liveBusy) return;
       if (!this.liveVid.srcObject || this.liveVid.readyState < 2) return;
-      const vw = this.liveVid.videoWidth || 800;
-      const vh = this.liveVid.videoHeight || 450;
-      const outW = Math.min(800, vw);
-      const outH = Math.max(140, Math.round((outW * vh) / vw));
+      const vw = this.liveVid.videoWidth || 768;
+      const vh = this.liveVid.videoHeight || 432;
+      const outW = Math.min(768, vw);
+      const outH = Math.max(144, Math.round((outW * vh) / vw));
       if (this.liveCanvas.width !== outW || this.liveCanvas.height !== outH) {
         this.liveCanvas.width = outW;
         this.liveCanvas.height = outH;
       }
-      const ctx = this.liveCanvas.getContext("2d");
+      const ctx = this.liveCanvas.getContext("2d", { alpha: false });
       ctx.drawImage(this.liveVid, 0, 0, outW, outH);
-      const dataUrl = this.liveCanvas.toDataURL("image/jpeg", 0.64);
-      const b64 = dataUrl.split(",")[1];
-      if (b64) {
-        postMedia({ kind: "live", data: b64 });
+      this.liveBusy = true;
+      const gen = this._liveGen;
+      this.liveFid = (this.liveFid + 1) & 0x7fffffff;
+      const p = this._sliceAndSend(
+        this.liveCanvas,
+        "live_batch",
+        this.liveFid,
+        () => this.livestreaming && gen === this._liveGen
+      ).finally(() => { this.liveBusy = false; });
+      this._liveInFlight = p;
+    }, 95);
+  }
+
+  setDropPreviewRate(rate) {
+    const prev = this.dropRate;
+    this.dropRate = rate;
+    if (prev <= 0 && rate > 0) {
+      if (this.capCanvas && !this.camOff) {
+        const b = this._ensureBuffer("self_vids:__SELF__", this.capCanvas.width, this.capCanvas.height);
+        b.getContext("2d").drawImage(this.capCanvas, 0, 0);
       }
-    }, 105);
+      if (this.liveCanvas && this.livestreaming) {
+        const b = this._ensureBuffer("self_lives:__SELF__", this.liveCanvas.width, this.liveCanvas.height);
+        b.getContext("2d").drawImage(this.liveCanvas, 0, 0);
+      }
+    }
+    this.syncLocalPreviews();
   }
 
   syncLocalPreviews() {
     if (this.hiddenVid) {
+      this._attachOffscreenVideo(this.hiddenVid);
       if (this.localStream && !this.camOff) {
         if (this.hiddenVid.srcObject !== this.localStream) {
           this.hiddenVid.srcObject = this.localStream;
-          this.hiddenVid.play().catch(() => {});
         }
+        if (this.hiddenVid.paused) this.hiddenVid.play().catch(() => {});
       } else {
         this.hiddenVid.srcObject = null;
       }
     }
     const selfVid = document.getElementById("localPreviewVid");
+    const selfCvs = document.getElementById("selfDropPreviewCvs");
     const selfAv = document.getElementById("av_self") || document.getElementById("av_me");
+    const showPostDrop = this.dropRate > 0;
+
     if (selfVid) {
       if (this.localStream && !this.camOff) {
         if (selfVid.srcObject !== this.localStream) {
           selfVid.srcObject = this.localStream;
         }
-        selfVid.style.display = "block";
+        selfVid.style.display = showPostDrop ? "none" : "block";
         selfVid.style.transform = "scaleX(-1)";
+        if (selfCvs) {
+          selfCvs.style.display = showPostDrop ? "block" : "none";
+          selfCvs.style.transform = "scaleX(-1)";
+          if (showPostDrop) this._blitToVisible("self_vids:__SELF__", "selfDropPreviewCvs");
+        }
         if (selfAv) selfAv.style.display = "none";
         selfVid.play().catch(() => {});
       } else {
         selfVid.srcObject = null;
         selfVid.style.display = "none";
+        if (selfCvs) selfCvs.style.display = "none";
         if (selfAv) selfAv.style.display = "grid";
       }
     }
+    if (!showPostDrop) {
+      const sb = document.getElementById("loss_self_cam");
+      if (sb) sb.classList.remove("show");
+    }
 
     if (this.liveVid) {
+      this._attachOffscreenVideo(this.liveVid);
       if (this.screenStream && this.livestreaming) {
         if (this.liveVid.srcObject !== this.screenStream) {
           this.liveVid.srcObject = this.screenStream;
-          this.liveVid.play().catch(() => {});
         }
+        if (this.liveVid.paused) this.liveVid.play().catch(() => {});
       } else {
         this.liveVid.srcObject = null;
       }
     }
     const liveSelf = document.getElementById("localLivePreviewVid");
+    const liveSelfCvs = document.getElementById("selfLiveDropCvs");
     if (liveSelf) {
       if (this.screenStream && this.livestreaming) {
         if (liveSelf.srcObject !== this.screenStream) {
           liveSelf.srcObject = this.screenStream;
         }
-        liveSelf.style.display = "block";
+        liveSelf.style.display = showPostDrop ? "none" : "block";
         liveSelf.style.transform = "none";
+        if (liveSelfCvs) {
+          liveSelfCvs.style.display = showPostDrop ? "block" : "none";
+          if (showPostDrop) this._blitToVisible("self_lives:__SELF__", "selfLiveDropCvs");
+        }
         liveSelf.play().catch(() => {});
       } else {
         liveSelf.srcObject = null;
         liveSelf.style.display = "none";
+        if (liveSelfCvs) liveSelfCvs.style.display = "none";
       }
+    }
+    if (!showPostDrop) {
+      const lb = document.getElementById("loss_self_live");
+      if (lb) lb.classList.remove("show");
     }
   }
 
@@ -1287,13 +1449,18 @@ class AVEngine {
         }
       }
       this.camOff = false;
+      this._vidGen++;
       this.localStream.getVideoTracks().forEach(t => { t.enabled = true; });
       this.syncLocalPreviews();
     } else {
       this.camOff = true;
+      this._vidGen++;
       if (this.localStream) this.localStream.getVideoTracks().forEach(t => { t.enabled = false; });
       this.syncLocalPreviews();
-      postMedia({ kind: "vid_off" });
+      const prev = this._vidInFlight;
+      Promise.resolve(prev).finally(() => {
+        if (this.camOff) postMedia({ kind: "vid_off" });
+      });
     }
     if (this.onActiveChange) this.onActiveChange();
   }
@@ -1317,6 +1484,7 @@ class AVEngine {
           });
         }
         this.livestreaming = true;
+        this._liveGen++;
         this.screenStream.getVideoTracks()[0].onended = () => {
           if (this.livestreaming) this.stopLivestream();
         };
@@ -1336,6 +1504,7 @@ class AVEngine {
   stopLivestream() {
     const was = this.livestreaming;
     this.livestreaming = false;
+    this._liveGen++;
     if (this.liveTimer) { clearInterval(this.liveTimer); this.liveTimer = null; }
     if (this.screenStream) {
       this.screenStream.getTracks().forEach(t => t.stop());
@@ -1343,7 +1512,10 @@ class AVEngine {
     }
     this.syncLocalPreviews();
     if (was) {
-      postMedia({ kind: "live_stop" });
+      const prev = this._liveInFlight;
+      Promise.resolve(prev).finally(() => {
+        if (!this.livestreaming) postMedia({ kind: "live_stop" });
+      });
       if (this.onLiveStateChange) this.onLiveStateChange(false);
     }
     if (this.onActiveChange) this.onActiveChange();
@@ -1389,30 +1561,278 @@ class AVEngine {
     } catch (e) {}
   }
 
+  _ensureBuffer(bufKey, w, h) {
+    let c = this.peerBuffers[bufKey];
+    if (!c) {
+      c = document.createElement("canvas");
+      c.width = w || 400;
+      c.height = h || 296;
+      this.peerBuffers[bufKey] = c;
+    } else if (w && h && (c.width !== w || c.height !== h)) {
+      const tmp = document.createElement("canvas");
+      tmp.width = c.width; tmp.height = c.height;
+      tmp.getContext("2d").drawImage(c, 0, 0);
+      c.width = w; c.height = h;
+      c.getContext("2d").drawImage(tmp, 0, 0, w, h);
+    }
+    return c;
+  }
+
+  _blitToVisible(bufKey, domCvsId, hideElId) {
+    const buf = this.peerBuffers[bufKey];
+    const vis = document.getElementById(domCvsId);
+    if (!buf || !vis) return;
+    if (vis.width !== buf.width || vis.height !== buf.height) {
+      vis.width = buf.width;
+      vis.height = buf.height;
+    }
+    vis.style.display = "block";
+    vis.getContext("2d").drawImage(buf, 0, 0);
+    if (hideElId) {
+      const hEl = document.getElementById(hideElId);
+      if (hEl) hEl.style.display = "none";
+    }
+  }
+
+  restorePeerCanvases() {
+    for (const key of Object.keys(this.peerBuffers)) {
+      if (key.startsWith("vids:")) {
+        const s = key.slice(5);
+        this._blitToVisible(key, "vid_cvs_" + s, "av_" + s);
+      } else if (key.startsWith("lives:")) {
+        const s = key.slice(6);
+        this._blitToVisible(key, "live_cvs_" + s, "live_wait_" + s);
+      }
+    }
+  }
+
+  _applyLossGlitchStrip(buf, sliceIdx, totalSlices) {
+    if (!this.showGlitch || !buf) return;
+    const w = buf.width;
+    const h = buf.height;
+    const y0 = Math.round((sliceIdx * h) / totalSlices);
+    const sh = Math.max(1, Math.round(((sliceIdx + 1) * h) / totalSlices) - y0);
+    const ctx = buf.getContext("2d");
+    // Hiệu ứng lệch khối macroblock & nhiễu dải khi mất gói dữ liệu trên đường truyền
+    const shift = ((sliceIdx % 2 === 0) ? 1 : -1) * (8 + Math.floor(Math.random() * 12));
+    ctx.drawImage(buf, 0, y0, w, sh, shift, y0, w, sh);
+    ctx.fillStyle = "rgba(244, 63, 94, 0.17)";
+    ctx.fillRect(0, y0, w, sh);
+    ctx.fillStyle = "rgba(0, 0, 0, 0.35)";
+    ctx.fillRect(0, y0 + sh - 2, w, 2);
+  }
+
+  _setLossBadge(badgeId, missingCount, totalSlices, fullCut = false) {
+    const b = document.getElementById(badgeId);
+    if (!b) return;
+    if (fullCut) {
+      b.textContent = "⛔ GIÁN ĐOẠN 100% GÓI";
+      b.className = "loss-badge show";
+    } else if (missingCount > 0) {
+      const pct = Math.round((missingCount / totalSlices) * 100);
+      b.textContent = `⚡ Mất ${missingCount}/${totalSlices} gói (-${pct}%)`;
+      b.className = "loss-badge show" + (pct < 40 ? " warn" : "");
+    } else {
+      b.classList.remove("show");
+    }
+  }
+
+  _scheduleBlit(bufKey, domCvsId, hideElId) {
+    if (document.hidden || !window.requestAnimationFrame) {
+      this._blitToVisible(bufKey, domCvsId, hideElId);
+      return;
+    }
+    if (this._pendingBlits[bufKey]) return;
+    this._pendingBlits[bufKey] = true;
+    window.requestAnimationFrame(() => {
+      this._pendingBlits[bufKey] = false;
+      this._blitToVisible(bufKey, domCvsId, hideElId);
+    });
+  }
+
+  clearPeerStream(sliceKind, sender) {
+    const bufKey = `${sliceKind}:${sender}`;
+    delete this.peerBuffers[bufKey];
+    delete this._pendingBlits[bufKey];
+    if (this.sliceTrackers[bufKey]) {
+      this.sliceTrackers[bufKey].active = false;
+      delete this.sliceTrackers[bufKey];
+    }
+    const badgeId = sliceKind === "vids" ? ("loss_vid_" + sender) : ("loss_live_" + sender);
+    const badge = document.getElementById(badgeId);
+    if (badge) badge.classList.remove("show");
+  }
+
+  clearAllPeerStreams() {
+    this.peerBuffers = {};
+    this.sliceTrackers = {};
+    this._pendingBlits = {};
+    this._frameDecoders = {};
+  }
+
+  _checkStreamFreeze() {
+    const now = Date.now();
+    for (const [key, tr] of Object.entries(this.sliceTrackers)) {
+      if (!tr.active) continue;
+      if (key.startsWith("self_") && this.dropRate <= 0) continue;
+      if (now - tr.lastOkAt > 1250) {
+        this._setLossBadge(tr.badgeId, tr.total, tr.total, true);
+      }
+    }
+  }
+
+  updateIncomingSlice(m) {
+    const kind = m.kind; // "vids" | "lives" | "self_vids" | "self_lives"
+    const isSelf = kind.startsWith("self_");
+    if (isSelf && this.dropRate <= 0) return;
+
+    const senderKey = isSelf ? "__SELF__" : m.sender;
+    const bufKey = `${kind}:${senderKey}`;
+    const domCvsId = kind === "vids" ? ("vid_cvs_" + m.sender)
+      : (kind === "lives" ? ("live_cvs_" + m.sender)
+      : (kind === "self_vids" ? "selfDropPreviewCvs" : "selfLiveDropCvs"));
+    const hideElId = kind === "vids" ? ("av_" + m.sender)
+      : (kind === "lives" ? ("live_wait_" + m.sender) : null);
+    const badgeId = kind === "vids" ? ("loss_vid_" + m.sender)
+      : (kind === "lives" ? ("loss_live_" + m.sender)
+      : (kind === "self_vids" ? "loss_self_cam" : "loss_self_live"));
+
+    const total = m.total_slices || 8;
+    const idx = m.slice_idx || 0;
+    const fid = m.fid || 0;
+    const w = m.w || 400;
+    const h = m.h || 296;
+    const buf = this._ensureBuffer(bufKey, w, h);
+
+    let tr = this.sliceTrackers[bufKey];
+    if (!tr || (fid < tr.fid && (tr.fid - fid) > 4)) {
+      tr = { fid, received: new Set(), dropped: new Set(), total, badgeId, lastOkAt: Date.now(), active: true };
+      this.sliceTrackers[bufKey] = tr;
+    }
+    if (fid < tr.fid) {
+      return;
+    }
+    tr.active = true;
+    tr.badgeId = badgeId;
+    tr.total = total;
+
+    if (fid > tr.fid) {
+      // Tổng kết các gói bị thiếu của frame trước (phát hiện từ lỗ hổng gói Client -> Server)
+      let missedPrev = 0;
+      for (let s = 0; s < tr.total; s++) {
+        if (!tr.received.has(s)) {
+          missedPrev++;
+          if (!tr.dropped.has(s)) this._applyLossGlitchStrip(buf, s, tr.total);
+        }
+      }
+      this._setLossBadge(badgeId, missedPrev, tr.total, false);
+      if (missedPrev > 0) this._scheduleBlit(bufKey, domCvsId, hideElId);
+      tr.fid = fid;
+      tr.received.clear();
+      tr.dropped.clear();
+    }
+
+    if (m.dropped) {
+      tr.dropped.add(idx);
+      this._applyLossGlitchStrip(buf, idx, total);
+      this._setLossBadge(badgeId, tr.dropped.size, total, tr.dropped.size >= total);
+      this._scheduleBlit(bufKey, domCvsId, hideElId);
+      return;
+    }
+
+    if (!m.data) return;
+    tr.received.add(idx);
+    tr.lastOkAt = Date.now();
+    if (tr.received.size === total) {
+      this._setLossBadge(badgeId, 0, total, false);
+    }
+
+    const sliceFid = fid;
+    const img = new Image();
+    const paintSlice = () => {
+      const curTr = this.sliceTrackers[bufKey];
+      const curBuf = this.peerBuffers[bufKey];
+      if (!curTr || !curTr.active || !curBuf || sliceFid < curTr.fid) return;
+      const y0 = Math.round((idx * curBuf.height) / total);
+      const sh = Math.max(1, Math.round(((idx + 1) * curBuf.height) / total) - y0);
+      curBuf.getContext("2d").drawImage(img, 0, 0, img.width, img.height, 0, y0, curBuf.width, sh);
+      this._scheduleBlit(bufKey, domCvsId, hideElId);
+    };
+    img.src = "data:image/jpeg;base64," + m.data;
+    if (img.decode) {
+      img.decode().then(paintSlice).catch(() => {});
+    } else {
+      img.onload = paintSlice;
+    }
+  }
+
+  _decodeLegacyFrame(key, b64, imgId, cvsId, fallbackId) {
+    let st = this._frameDecoders[key];
+    if (!st) {
+      st = { busy: false, next: null, token: 0 };
+      this._frameDecoders[key] = st;
+    }
+    if (st.busy) {
+      st.next = b64;
+      return;
+    }
+    const pump = (frameB64) => {
+      const myToken = ++st.token;
+      st.busy = true;
+      const url = "data:image/jpeg;base64," + frameB64;
+      const pre = new Image();
+      const finish = () => {
+        if (this._frameDecoders[key] !== st || st.token !== myToken) return;
+        const img = document.getElementById(imgId);
+        const cvs = document.getElementById(cvsId);
+        const fb = document.getElementById(fallbackId);
+        if (img) {
+          img.src = url;
+          img.style.display = "block";
+        }
+        if (cvs) cvs.style.display = "none";
+        if (fb) fb.style.display = "none";
+        if (st.next) {
+          const nxt = st.next;
+          st.next = null;
+          pump(nxt);
+        } else {
+          st.busy = false;
+        }
+      };
+      pre.src = url;
+      if (pre.decode) pre.decode().then(finish).catch(finish);
+      else { pre.onload = finish; pre.onerror = finish; }
+    };
+    pump(b64);
+  }
+
   updateIncomingVideo(sender, b64) {
     const img = document.getElementById("vid_" + sender);
+    const cvs = document.getElementById("vid_cvs_" + sender);
     const av = document.getElementById("av_" + sender);
-    if (!img) return;
     if (b64) {
-      img.src = "data:image/jpeg;base64," + b64;
-      img.style.display = "block";
-      if (av) av.style.display = "none";
+      this._decodeLegacyFrame("vid:" + sender, b64, "vid_" + sender, "vid_cvs_" + sender, "av_" + sender);
     } else {
-      img.style.display = "none";
+      delete this._frameDecoders["vid:" + sender];
+      this.clearPeerStream("vids", sender);
+      if (img) { img.style.display = "none"; img.removeAttribute("src"); }
+      if (cvs) cvs.style.display = "none";
       if (av) av.style.display = "grid";
     }
   }
 
   updateIncomingLive(sender, b64) {
     const img = document.getElementById("live_img_" + sender);
+    const cvs = document.getElementById("live_cvs_" + sender);
     const wait = document.getElementById("live_wait_" + sender);
-    if (!img) return;
     if (b64) {
-      img.src = "data:image/jpeg;base64," + b64;
-      img.style.display = "block";
-      if (wait) wait.style.display = "none";
+      this._decodeLegacyFrame("live:" + sender, b64, "live_img_" + sender, "live_cvs_" + sender, "live_wait_" + sender);
     } else {
-      img.style.display = "none";
+      delete this._frameDecoders["live:" + sender];
+      this.clearPeerStream("lives", sender);
+      if (img) { img.style.display = "none"; img.removeAttribute("src"); }
+      if (cvs) cvs.style.display = "none";
       if (wait) wait.style.display = "grid";
     }
   }
@@ -1430,6 +1850,12 @@ class AVEngine {
     this.stopRingtone();
     this.active = false;
     this.camOff = true;
+    this._vidGen++;
+    this.vidBusy = false;
+    this._audPending = 0;
+    if (!keepLivestream) {
+      this.clearAllPeerStreams();
+    }
     if (this.videoTimer) { clearInterval(this.videoTimer); this.videoTimer = null; }
     if (this.callTimer) { clearInterval(this.callTimer); this.callTimer = null; }
     if (this.processor) { try { this.processor.disconnect(); } catch (e) {} this.processor = null; }
@@ -1519,18 +1945,24 @@ class BufferedLineReader:
         self.sock = sock
         self.max_bytes = max_bytes
         self._buf = bytearray()
+        self._scan_pos = 0
+
+    def has_buffered_line(self) -> bool:
+        return self._buf.find(b"\n", self._scan_pos) != -1
 
     def readline(self, encoding: str = "utf-8") -> str | None:
         while True:
-            nl_idx = self._buf.find(b"\n")
+            nl_idx = self._buf.find(b"\n", self._scan_pos)
             if nl_idx != -1:
                 raw = bytes(self._buf[:nl_idx])
                 del self._buf[: nl_idx + 1]
+                self._scan_pos = 0
                 try:
                     return raw.decode(encoding).rstrip("\r")
                 except UnicodeDecodeError as exc:
                     raise ValueError("Dữ liệu nhận được không phải UTF-8 hợp lệ.") from exc
 
+            self._scan_pos = len(self._buf)
             if len(self._buf) >= self.max_bytes:
                 raise ValueError(f"Thông điệp vượt quá giới hạn {self.max_bytes} byte.")
 
@@ -1540,6 +1972,7 @@ class BufferedLineReader:
                     return None
                 raw = bytes(self._buf)
                 self._buf.clear()
+                self._scan_pos = 0
                 try:
                     return raw.decode(encoding).rstrip("\r")
                 except UnicodeDecodeError as exc:
@@ -1565,11 +1998,14 @@ class WebUIController:
         self.on_shutdown = on_shutdown
 
         self._lock = threading.Condition()
-        self._seq = 0
+        self._seq = 1
         self._media_seq = 0
         self._events: list[dict[str, Any]] = []
         self._media: list[dict[str, Any]] = []
+        self._slice_frames: dict[tuple[str, str], dict[int, dict[int, dict[str, Any]]]] = {}
+        self._polled_fid: dict[tuple[str, str], int] = {}
         self._state: dict[str, Any] = {}
+        self._drop_stats: dict[str, Any] = {"drop_rate": 0.0, "tx_sent": 0, "tx_dropped": 0}
         self._closed = False
         self._last_poll_at = time.monotonic()
         self._close_beacon_at: float | None = None
@@ -1590,14 +2026,68 @@ class WebUIController:
                 self._events = self._events[-500:]
             self._lock.notify_all()
 
-    def emit_media(self, kind: str, **payload: Any) -> None:
+    def set_drop_stats(self, **updates: Any) -> None:
+        with self._lock:
+            self._drop_stats.update(updates)
+
+    def get_drop_stats(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._drop_stats)
+
+    def flush_media(self) -> None:
+        with self._lock:
+            self._lock.notify_all()
+
+    def emit_media(self, kind: str, _notify: bool = True, **payload: Any) -> None:
         with self._lock:
             self._media_seq += 1
             item = {"seq": self._media_seq, "kind": kind, **payload}
-            self._media.append(item)
-            if len(self._media) > 45:
-                self._media = self._media[-45:]
-            self._lock.notify_all()
+            if kind in ("vids", "lives", "self_vids", "self_lives"):
+                sender = str(payload.get("sender", ""))
+                s_idx = int(payload.get("slice_idx", 0))
+                fid = int(payload.get("fid", 0))
+                stream_key = (kind, sender)
+                polled = self._polled_fid.get(stream_key, -1)
+                if polled > fid and (polled - fid) > 4:
+                    # Sender restarted stream with reset fid counter
+                    self._slice_frames.pop(stream_key, None)
+                    polled = -1
+                    self._polled_fid.pop(stream_key, None)
+                frames = self._slice_frames.setdefault(stream_key, {})
+                frames.setdefault(fid, {})[s_idx] = item
+                # Giữ trọn vẹn frame đang gửi dở tới trình duyệt (polled) + tối đa 1 frame mới nhất chưa poll,
+                # tuyệt đối không cắt ngang dải của một frame đang hiển thị gây báo mất gói giả.
+                unpolled_fids = sorted(f for f in frames if f > polled)
+                keep_unpolled = set(unpolled_fids[-1:])
+                for f in list(frames.keys()):
+                    if f != polled and f not in keep_unpolled:
+                        del frames[f]
+            else:
+                sender = str(payload.get("sender", ""))
+                if kind in ("vid", "live"):
+                    if not payload.get("data"):
+                        s_kind = "vids" if kind == "vid" else "lives"
+                        self._slice_frames.pop((s_kind, sender), None)
+                        self._polled_fid.pop((s_kind, sender), None)
+                    if sender:
+                        self._media = [
+                            m for m in self._media
+                            if not (m["kind"] == kind and str(m.get("sender", "")) == sender)
+                        ]
+                self._media.append(item)
+                if len(self._media) > 120:
+                    kept: list[dict[str, Any]] = []
+                    aud_kept = 0
+                    for m in reversed(self._media):
+                        if m["kind"] == "aud":
+                            if aud_kept >= 80:
+                                continue
+                            aud_kept += 1
+                        kept.append(m)
+                    kept.reverse()
+                    self._media = kept
+            if _notify:
+                self._lock.notify_all()
 
     def snapshot_since(self, since: int, media_since: int = 0, wait_sec: float = 15.0) -> dict[str, Any]:
         with self._lock:
@@ -1607,12 +2097,32 @@ class WebUIController:
             if self._seq <= since and self._media_seq <= media_since and not self._closed:
                 self._lock.wait(timeout=wait_sec)
             self._last_poll_at = time.monotonic()
+            state_changed = self._seq > since
             new_events = [e for e in self._events if e["seq"] > since]
             new_media = [m for m in self._media if m["seq"] > media_since]
+            slice_items: list[dict[str, Any]] = []
+            for stream_key, frames in list(self._slice_frames.items()):
+                max_fid = max(frames.keys()) if frames else -1
+                for fid in sorted(frames.keys()):
+                    f_slices = frames[fid]
+                    delivered_any = False
+                    for s_idx in sorted(f_slices.keys()):
+                        it = f_slices[s_idx]
+                        if it["seq"] > media_since:
+                            slice_items.append(it)
+                            delivered_any = True
+                    if delivered_any and fid > self._polled_fid.get(stream_key, -1):
+                        self._polled_fid[stream_key] = fid
+                    # Dọn các frame cũ đã giao xong hoàn toàn
+                    if fid < max_fid and all(it["seq"] <= self._media_seq for it in f_slices.values()) and not delivered_any:
+                        del frames[fid]
+            slice_items.sort(key=lambda x: (int(x.get("fid", 0)), int(x.get("slice_idx", 0)), x["seq"]))
+            new_media.extend(slice_items)
             return {
                 "seq": self._seq,
                 "media_seq": self._media_seq,
-                "state": dict(self._state),
+                "state_changed": state_changed,
+                "state": dict(self._state) if state_changed else None,
                 "events": new_events,
                 "media": new_media,
             }
@@ -1708,8 +2218,16 @@ def run_desktop_web_app(
     on_started: Callable[[int], None] | None = None,
 ) -> None:
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
+
+        def handle(self) -> None:
+            try:
+                super().handle()
+            except (ConnectionError, OSError):
+                pass
 
         def _send_json(self, data: dict[str, Any], status: int = HTTPStatus.OK) -> None:
             raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -1738,11 +2256,15 @@ def run_desktop_web_app(
                 self._send_json(controller.snapshot_since(since, msince))
                 return
 
+            if parsed.path == "/api/drop-stats":
+                self._send_json(controller.get_drop_stats())
+                return
+
             if parsed.path == "/api/health":
                 self._send_json({"ok": True})
                 return
 
-            self.send_error(HTTPStatus.NOT_FOUND)
+            self._send_json({"ok": False}, status=HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
@@ -1750,7 +2272,7 @@ def run_desktop_web_app(
 
             if parsed.path == "/api/window-closed":
                 if length > 0:
-                    self.rfile.read(min(length, 1024))
+                    self.rfile.read(length)
                 controller.mark_window_closed()
                 self._send_json({"ok": True})
                 return
@@ -1785,11 +2307,21 @@ def run_desktop_web_app(
                     self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
 
-            self.send_error(HTTPStatus.NOT_FOUND)
+            if length > 0:
+                self.rfile.read(length)
+            self._send_json({"ok": False}, status=HTTPStatus.NOT_FOUND)
 
     class QuietServer(ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = True
+
+        def get_request(self):
+            conn, addr = super().get_request()
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            return conn, addr
 
     httpd = QuietServer(("127.0.0.1", 0), Handler)
     ui_port = httpd.server_address[1]
@@ -1834,6 +2366,9 @@ def run_desktop_web_app(
                 "--disable-background-networking",
                 "--disable-component-update",
                 "--disable-notifications",
+                "--disable-background-timer-throttling",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
             ]
             if is_edge:
                 cmd.append(

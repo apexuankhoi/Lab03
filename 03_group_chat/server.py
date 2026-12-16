@@ -12,10 +12,12 @@ Protocol:
 
 from __future__ import annotations
 
+import collections
+import random
 import socket
 import sys
 import threading
-from typing import Any
+from typing import Any, Callable
 
 from group_features import RoomCoordinator, build_group_html
 from ui_app import BufferedLineReader, WebUIController, get_local_ipv4_list, run_desktop_web_app
@@ -30,13 +32,136 @@ LOGIN_TIMEOUT = 15.0
 clients: dict[socket.socket, str] = {}
 client_addrs: dict[socket.socket, str] = {}
 client_locks: dict[socket.socket, threading.Lock] = {}
+client_outboxes: dict[socket.socket, "ClientMediaOutbox"] = {}
+name_to_sock: dict[str, socket.socket] = {}
 ready_clients: set[socket.socket] = set()
 clients_lock = threading.Lock()
 
 
-def send_line(sock: socket.socket, text: str) -> None:
+def encode_line(text: str) -> bytes:
     clean_text = text.replace("\r", " ").replace("\n", " ")
-    sock.sendall((clean_text + "\n").encode(ENCODING))
+    return (clean_text + "\n").encode(ENCODING)
+
+
+def send_line(sock: socket.socket, text: str) -> None:
+    sock.sendall(encode_line(text))
+
+
+class ClientMediaOutbox:
+    """Hàng đợi gửi media riêng cho từng client: ưu tiên âm thanh, không xé lẻ frame đang gửi và tự bỏ frame cũ chưa gửi."""
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        sock_lock: threading.Lock,
+        on_dead: Callable[[socket.socket], None],
+    ) -> None:
+        self.sock = sock
+        self.sock_lock = sock_lock
+        self.on_dead = on_dead
+        self._cond = threading.Condition()
+        self._closed = False
+        self._clears: collections.deque[bytes] = collections.deque()
+        self._aud: collections.deque[bytes] = collections.deque(maxlen=24)
+        self._active_fid: dict[tuple[str, str], int] = {}
+        self._finishing_slices: dict[tuple[str, str], list[bytes]] = {}
+        self._pending_frame: dict[tuple[str, str], tuple[int, list[bytes]]] = {}
+        self._single_frames: dict[tuple[str, str], bytes] = {}
+        threading.Thread(target=self._writer_loop, daemon=True).start()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._clears.clear()
+            self._aud.clear()
+            self._finishing_slices.clear()
+            self._pending_frame.clear()
+            self._single_frames.clear()
+            self._cond.notify_all()
+
+    def enqueue(self, media_kind: str, sender: str, fid: int, encoded: bytes) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            if media_kind == "aud":
+                self._aud.append(encoded)
+            elif media_kind in ("vid_clear", "live_clear"):
+                s_kind = "vids" if media_kind == "vid_clear" else "lives"
+                l_kind = "vid" if media_kind == "vid_clear" else "live"
+                self._active_fid.pop((s_kind, sender), None)
+                self._finishing_slices.pop((s_kind, sender), None)
+                self._pending_frame.pop((s_kind, sender), None)
+                self._single_frames.pop((l_kind, sender), None)
+                self._clears.append(encoded)
+            elif media_kind in ("vids", "lives"):
+                skey = (media_kind, sender)
+                act = self._active_fid.get(skey, -1)
+                if act > fid and (act - fid) > 4:
+                    act = -1
+                    self._active_fid.pop(skey, None)
+                    self._finishing_slices.pop(skey, None)
+                    self._pending_frame.pop(skey, None)
+                if fid == act:
+                    self._finishing_slices.setdefault(skey, []).append(encoded)
+                elif fid > act:
+                    pend = self._pending_frame.get(skey)
+                    if pend is None or fid > pend[0] or (pend[0] > fid and (pend[0] - fid) > 4):
+                        self._pending_frame[skey] = (fid, [encoded])
+                    elif fid == pend[0]:
+                        pend[1].append(encoded)
+            else:
+                self._single_frames[(media_kind, sender)] = encoded
+            self._cond.notify()
+
+    def _has_work_unlocked(self) -> bool:
+        return bool(
+            self._clears
+            or self._aud
+            or self._finishing_slices
+            or self._pending_frame
+            or self._single_frames
+        )
+
+    def _pop_next_unlocked(self) -> bytes | None:
+        if self._clears:
+            items = list(self._clears)
+            self._clears.clear()
+            return b"".join(items)
+        if self._aud:
+            chunks: list[bytes] = []
+            while self._aud and len(chunks) < 4:
+                chunks.append(self._aud.popleft())
+            return b"".join(chunks)
+        if self._finishing_slices:
+            skey = next(iter(self._finishing_slices))
+            return b"".join(self._finishing_slices.pop(skey))
+        if self._pending_frame:
+            skey = next(iter(self._pending_frame))
+            fid, batch = self._pending_frame.pop(skey)
+            self._active_fid[skey] = fid
+            return b"".join(batch)
+        if self._single_frames:
+            skey = next(iter(self._single_frames))
+            return self._single_frames.pop(skey)
+        return None
+
+    def _writer_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._closed and not self._has_work_unlocked():
+                    self._cond.wait()
+                if self._closed:
+                    return
+                payload = self._pop_next_unlocked()
+            if not payload:
+                continue
+            try:
+                with self.sock_lock:
+                    self.sock.sendall(payload)
+            except OSError:
+                self.close()
+                self.on_dead(self.sock)
+                return
 
 
 def recv_line(sock: socket.socket, max_bytes: int = MAX_LINE_BYTES) -> str | None:
@@ -88,6 +213,7 @@ def send_to_client(sock: socket.socket, text: str, on_event=None, coordinator: R
 
 
 def broadcast(text: str, exclude: socket.socket | None = None, on_event=None, coordinator: RoomCoordinator | None = None) -> None:
+    encoded = encode_line(text)
     with clients_lock:
         targets = [
             (sock, client_locks[sock])
@@ -99,7 +225,7 @@ def broadcast(text: str, exclude: socket.socket | None = None, on_event=None, co
     for sock, sock_lock in targets:
         try:
             with sock_lock:
-                send_line(sock, text)
+                sock.sendall(encoded)
         except OSError:
             dead_clients.append(sock)
 
@@ -119,10 +245,18 @@ def remove_client(
 ) -> None:
     with clients_lock:
         username = clients.pop(sock, None)
+        if username:
+            mapped = name_to_sock.get(username.casefold())
+            if mapped is sock:
+                name_to_sock.pop(username.casefold(), None)
         client_addrs.pop(sock, None)
         client_locks.pop(sock, None)
+        outbox = client_outboxes.pop(sock, None)
         was_ready = sock in ready_clients
         ready_clients.discard(sock)
+
+    if outbox is not None:
+        outbox.close()
 
     try:
         sock.close()
@@ -145,10 +279,13 @@ def remove_client(
 def find_ready_client_by_name(target_name: str) -> tuple[socket.socket | None, str | None]:
     needle = target_name.casefold()
     with clients_lock:
-        for sock in ready_clients:
-            name = clients.get(sock)
+        sock = name_to_sock.get(needle)
+        if sock is not None and sock in ready_clients:
+            return sock, clients.get(sock)
+        for s in ready_clients:
+            name = clients.get(s)
             if name and name.casefold() == needle:
-                return sock, name
+                return s, name
     return None, None
 
 
@@ -181,15 +318,23 @@ def handle_client(
 
         sock_lock = threading.Lock()
         with clients_lock:
-            if username.casefold() in {name.casefold() for name in clients.values()}:
+            if username.casefold() in name_to_sock:
                 error_msg = "ERROR|Tên này đang được sử dụng."
             elif len(clients) >= MAX_CLIENTS:
                 error_msg = "ERROR|Phòng chat đã đầy."
             else:
                 error_msg = None
                 clients[client_socket] = username
+                name_to_sock[username.casefold()] = client_socket
                 client_addrs[client_socket] = peer
                 client_locks[client_socket] = sock_lock
+                client_outboxes[client_socket] = ClientMediaOutbox(
+                    client_socket,
+                    sock_lock,
+                    on_dead=lambda dead_sock: remove_client(
+                        dead_sock, announce=True, on_event=on_event, coordinator=coordinator
+                    ),
+                )
 
         if error_msg is not None:
             send_line(client_socket, error_msg)
@@ -281,6 +426,9 @@ class GroupChatServerApp:
     def __init__(self) -> None:
         self.server_sock: socket.socket | None = None
         self.closing = False
+        self.rx_drop_rate = 0.0  # Cho phép mô phỏng rớt gói Client -> Server ngay từ phía Server nếu kéo ở Server
+        self.rx_accepted_pkts = 0
+        self.rx_dropped_pkts = 0
         self.ui = WebUIController(
             build_group_html("server", PORT, MAX_CLIENTS),
             on_action=self.handle_action,
@@ -289,9 +437,15 @@ class GroupChatServerApp:
         )
         self.coordinator = RoomCoordinator(
             send_to_user=self._send_to_user,
+            send_media_to_user=self._send_media_to_user,
             broadcast_all=self._broadcast_all,
             on_admin_event=self._on_event,
             on_admin_media=self._on_admin_media,
+            on_ingress_stats=lambda acc, drp: self.ui.set_drop_stats(
+                drop_rate=self.rx_drop_rate,
+                tx_sent=self.rx_accepted_pkts + acc,
+                tx_dropped=self.rx_dropped_pkts + drp,
+            ),
         )
         self.ui.set_state(
             status=f"Đang lắng nghe :{PORT}",
@@ -309,16 +463,90 @@ class GroupChatServerApp:
         if sock is not None:
             send_to_client(sock, line, on_event=self._on_event, coordinator=self.coordinator)
 
+    def _send_media_to_user(self, username: str, media_kind: str, sender: str, fid: int, line: str) -> None:
+        needle = username.casefold()
+        with clients_lock:
+            sock = name_to_sock.get(needle)
+            outbox = client_outboxes.get(sock) if (sock is not None and sock in ready_clients) else None
+        if outbox is not None:
+            outbox.enqueue(media_kind, sender, fid, encode_line(line))
+
     def _broadcast_all(self, line: str) -> None:
         broadcast(line, on_event=self._on_event, coordinator=self.coordinator)
 
-    def _on_admin_media(self, kind: str, sender: str, data: str) -> None:
-        self.ui.emit_media(kind, sender=sender, data=data)
+    def _on_admin_media(self, kind: str, sender: str, data: str, **meta: Any) -> None:
+        self.ui.emit_media(kind, sender=sender, data=data, **meta)
+
+    def _should_drop_tx(self) -> bool:
+        rate = self.rx_drop_rate
+        if rate <= 0.0:
+            return False
+        if rate >= 100.0:
+            return True
+        return (random.random() * 100.0) < rate
+
+    def _push_drop_stats(self) -> None:
+        self.ui.set_drop_stats(
+            drop_rate=self.rx_drop_rate,
+            tx_sent=self.rx_accepted_pkts + self.coordinator.ingress_accepted,
+            tx_dropped=self.rx_dropped_pkts + self.coordinator.ingress_dropped,
+        )
 
     def handle_media(self, payload: dict[str, Any]) -> None:
         kind = payload.get("kind")
         if kind == "aud" and payload.get("data"):
-            self.coordinator.handle_call_proto("Admin", f"AV_AUD|{payload['data']}")
+            if self._should_drop_tx():
+                self.rx_dropped_pkts += 1
+            else:
+                self.rx_accepted_pkts += 1
+                self.coordinator.handle_call_proto("Admin", f"AV_AUD|{payload['data']}")
+            self._push_drop_stats()
+        elif kind in ("vid_batch", "live_batch"):
+            slices = payload.get("slices") or []
+            total = len(slices)
+            if total == 0:
+                return
+            fid = int(payload.get("fid") or 0)
+            w = int(payload.get("w") or 384)
+            h = int(payload.get("h") or 288)
+            proto_prefix = "AV_VIDS" if kind == "vid_batch" else "AV_LIVES"
+            self_kind = "self_vids" if kind == "vid_batch" else "self_lives"
+            drop_active = self.rx_drop_rate > 0.0
+            for idx, b64_slice in enumerate(slices):
+                if not b64_slice:
+                    continue
+                if self._should_drop_tx():
+                    self.rx_dropped_pkts += 1
+                    if drop_active:
+                        self.ui.emit_media(
+                            self_kind,
+                            sender="Admin",
+                            slice_idx=idx,
+                            total_slices=total,
+                            fid=fid,
+                            w=w,
+                            h=h,
+                            dropped=True,
+                            data="",
+                        )
+                else:
+                    self.rx_accepted_pkts += 1
+                    self.coordinator.handle_call_proto(
+                        "Admin", f"{proto_prefix}|{idx}|{total}|{fid}|{w}|{h}|{b64_slice}"
+                    )
+                    if drop_active:
+                        self.ui.emit_media(
+                            self_kind,
+                            sender="Admin",
+                            slice_idx=idx,
+                            total_slices=total,
+                            fid=fid,
+                            w=w,
+                            h=h,
+                            dropped=False,
+                            data=b64_slice,
+                        )
+            self._push_drop_stats()
         elif kind == "vid" and payload.get("data"):
             self.coordinator.handle_call_proto("Admin", f"AV_VID|{payload['data']}")
         elif kind == "vid_off":
@@ -354,6 +582,18 @@ class GroupChatServerApp:
 
     def handle_action(self, payload: dict[str, Any]) -> dict[str, Any]:
         action = payload.get("action")
+        if action == "set_drop_rate":
+            rate = float(payload.get("rate", 0.0))
+            self.rx_drop_rate = max(0.0, min(100.0, rate))
+            self.coordinator.ingress_drop_rate = self.rx_drop_rate
+            if payload.get("reset_counts"):
+                self.rx_accepted_pkts = 0
+                self.rx_dropped_pkts = 0
+                self.coordinator.ingress_accepted = 0
+                self.coordinator.ingress_dropped = 0
+            self._push_drop_stats()
+            return {"ok": True, "rate": self.rx_drop_rate}
+
         if action == "call_join":
             mode = "video" if payload.get("mode") == "video" else "voice"
             self.coordinator.handle_call_proto("Admin", f"CALL_JOIN|{mode}")
@@ -491,6 +731,10 @@ class GroupChatServerApp:
                     client_socket, client_address = srv.accept()
                 except OSError:
                     break
+                try:
+                    client_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
                 threading.Thread(
                     target=handle_client,
                     args=(client_socket, client_address),
@@ -517,6 +761,10 @@ def run_cli() -> None:
 
         while True:
             client_socket, client_address = server.accept()
+            try:
+                client_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             thread = threading.Thread(target=handle_client, args=(client_socket, client_address), daemon=True)
             thread.start()
 
